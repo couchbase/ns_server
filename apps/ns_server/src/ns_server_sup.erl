@@ -86,6 +86,9 @@ child_specs() ->
      {initargs_updater, {initargs_updater, start_link, []},
       permanent, 1000, worker, [initargs_updater]},
 
+     {crash_dump_mgr, {crash_dump_mgr, start_link, []},
+      permanent, 1000, worker, [crash_dump_mgr]},
+
      {timer_lag_recorder, {timer_lag_recorder, start_link, []},
       permanent, 1000, worker, []},
 

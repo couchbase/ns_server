@@ -102,6 +102,7 @@ from testsets import \
     leave_marker_startup_tests, \
     node_info_tests, \
     bucket_flush_tests, \
+    crash_dump_tests, \
     tls_settings_tests
 
 tmp_cluster_dir = os.path.join(testlib.get_cluster_test_dir(),

@@ -139,6 +139,26 @@ get_number(Min, Max, Default) ->
 get_string(SV) ->
     {ok, list_to_binary(string:strip(SV))}.
 
+get_crash_dump_dir("") ->
+    {ok, undefined};
+get_crash_dump_dir(SV) ->
+    case unicode:characters_to_list(list_to_binary(SV)) of
+        Dir when is_list(Dir) ->
+            %% NUL can't be passed to the VMs in ERL_CRASH_DUMP, and other
+            %% control characters in a path are almost certainly a mistake
+            IsControl = fun (C) -> C < 32 orelse C =:= 127 end,
+            case {lists:any(IsControl, Dir), filename:pathtype(Dir)} of
+                {true, _} ->
+                    {error, "Must not contain control characters"};
+                {false, absolute} ->
+                    {ok, unicode:characters_to_binary(filename:absname(Dir))};
+                {false, _} ->
+                    {error, "Must be an absolute path"}
+            end;
+        _ ->
+            {error, "Value must be valid utf8"}
+    end.
+
 get_tls_version(SV) ->
     TlsVersions = ns_ssl_services_setup:get_tls_version_map(),
     SupportedStr = [atom_to_list(S) || S <- lists:sort(maps:keys(TlsVersions))],
@@ -853,6 +873,13 @@ conf(internal) ->
                   fun get_bool/1}];
             false ->
                 []
+        end ++
+        case cluster_compat_mode:is_cluster_ponyo() of
+            true ->
+                [{crash_dump_dir, crashDumpDir, undefined,
+                  fun get_crash_dump_dir/1}];
+            false ->
+                []
         end;
 
 
@@ -1053,6 +1080,37 @@ handle_post_with_parsed_data(Type, ToSet, Req) ->
               reply_json(Req, {[{errors, Errors}]}, 400)
       end.
 
+validate_crash_dump_dir(ToSet) ->
+    case proplists:get_value([crash_dump_dir], ToSet) of
+        undefined ->
+            {ok, []};
+        Bin ->
+            Dir = unicode:characters_to_list(Bin),
+            Nodes = ns_node_disco:nodes_wanted(),
+            Problems = crash_dump_mgr:check_dir_on_nodes(Nodes, Dir),
+            Unusable = [{N, Reason} || {N, {dir, Reason}} <- Problems],
+            %% Nodes that couldn't be checked (e.g. are down or busy) say
+            %% nothing about the directory, so they don't block saving it, as
+            %% long as at least one node confirmed it can be used. Such nodes
+            %% fall back to the default location if the directory turns out
+            %% to be unusable there.
+            case {Unusable, length(Problems) =:= length(Nodes)} of
+                {[], false} ->
+                    {ok, []};
+                {[], true} ->
+                    {error, [crash_dump_dir_msg(
+                               format_crash_dump_unchecked_error(
+                                 Dir, Problems))]};
+                {_, _} ->
+                    {error, [crash_dump_dir_msg(
+                               format_crash_dump_unusable_error(
+                                 Dir, Unusable))]}
+            end
+    end.
+
+crash_dump_dir_msg(Msg) ->
+    unicode:characters_to_binary(["crashDumpDir - ", Msg]).
+
 validate_all_keys(security, ToSet, Config) ->
     ExtractVal = fun (Key, Default) ->
                      case proplists:lookup([Key], ToSet) of
@@ -1074,6 +1132,8 @@ validate_all_keys(security, ToSet, Config) ->
                  end,
     validate_argon2id_params(ToSet, ExtractVal);
 
+validate_all_keys(internal, ToSet, _Config) ->
+    validate_crash_dump_dir(ToSet);
 validate_all_keys(_Type, _ToSet, _Config) ->
     {ok, []}.
 
@@ -1989,6 +2049,25 @@ handle_settings_data_service_post(Req) ->
        validator:no_duplicate_keys(_),
        validator:unsupported(_)]).
 
+with_hostnames(Problems) ->
+    Config = ns_config:latest(),
+    Localhost = misc:localhost(),
+    AFamily = cb_dist:address_family(),
+    [{menelaus_web_node:build_node_hostname(Config, N, Localhost, AFamily),
+      Problem} || {N, Problem} <- Problems].
+
+format_crash_dump_unusable_error(Dir, Unusable) ->
+    Reasons = [io_lib:format("~s (~p)", [Host, Reason])
+               || {Host, Reason} <- with_hostnames(Unusable)],
+    io_lib:format("Directory ~ts can't be used on nodes: ~s",
+                  [Dir, lists:join(", ", Reasons)]).
+
+format_crash_dump_unchecked_error(Dir, Problems) ->
+    Hosts = [Host || {Host, _} <- with_hostnames(Problems)],
+    io_lib:format("Couldn't confirm that directory ~ts can be used on any "
+                  "node: failed to check on ~s. Try again later.",
+                  [Dir, lists:join(", ", Hosts)]).
+
 parse_int_creds_rotation_int("0") ->
     %% Zero means "disabled"
     {ok, 0};
@@ -1999,6 +2078,18 @@ parse_int_creds_rotation_int(Str) ->
     (get_number(cb_creds_rotation:extract_protection_sleep(), 31536000000))(Str).
 
 -ifdef(TEST).
+get_crash_dump_dir_test() ->
+    ?assertEqual({ok, undefined}, get_crash_dump_dir("")),
+    ?assertEqual({ok, <<"/dumps">>}, get_crash_dump_dir("/dumps/")),
+    ?assertEqual({ok, <<"/d", 1092/utf8>>},
+                 get_crash_dump_dir(binary_to_list(<<"/d", 1092/utf8>>))),
+    ?assertEqual({error, "Must be an absolute path"},
+                 get_crash_dump_dir("dumps")),
+    ?assertEqual({error, "Value must be valid utf8"},
+                 get_crash_dump_dir([$/, 255])),
+    [?assertEqual({error, "Must not contain control characters"},
+                  get_crash_dump_dir("/d" ++ [C])) || C <- [0, $\n, 127]].
+
 build_kvs_test() ->
     Cfg = [#{key2 => value,
              key3 => [{sub_key2, value}],

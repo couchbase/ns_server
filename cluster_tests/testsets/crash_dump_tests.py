@@ -1,0 +1,92 @@
+# @author Couchbase <info@couchbase.com>
+# @copyright 2026-Present Couchbase, Inc.
+#
+# Use of this software is governed by the Business Source License included in
+# the file licenses/BSL-Couchbase.txt.  As of the Change Date specified in that
+# file, in accordance with the Business Source License, use of this software
+# will be governed by the Apache License, Version 2.0, included in the file
+# licenses/APL2.txt.
+import os
+import shutil
+import tempfile
+
+import testlib
+
+ENDPOINT = '/internalSettings'
+KEY = 'crashDumpDir'
+
+
+class CrashDumpTests(testlib.BaseTestSet):
+
+    @staticmethod
+    def requirements():
+        return testlib.ClusterRequirements(num_nodes=2, num_connected=2)
+
+    def setup(self):
+        self.dir = tempfile.mkdtemp(prefix='crash_dumps.')
+
+    def teardown(self):
+        set_dir(self.cluster, '')
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_teardown(self):
+        # So that a failed test doesn't leave the directory set for the next
+        set_dir(self.cluster, '')
+
+    def default_test(self):
+        testlib.assert_eq(get_dir(self.cluster), None)
+
+    def bad_values_test(self):
+        testlib.post_fail(self.cluster, ENDPOINT, 400,
+                          data={KEY: 'relative/path'})
+        r = testlib.post_fail(self.cluster, ENDPOINT, 400,
+                              data={KEY: '/dumps\n'})
+        testlib.assert_in('control characters', r.text)
+
+    def set_and_reset_test(self):
+        r = set_dir(self.cluster, self.dir)
+        testlib.assert_eq(r, [])
+        testlib.assert_eq(get_dir(self.cluster), self.dir)
+        self.wait_for_dumps_in_dir(True)
+
+        r = set_dir(self.cluster, '')
+        testlib.assert_eq(r, [])
+        testlib.assert_eq(get_dir(self.cluster), None)
+        self.wait_for_dumps_in_dir(False)
+
+    def missing_dir_test(self):
+        set_dir(self.cluster, self.dir)
+        self.wait_for_dumps_in_dir(True)
+
+        # Unusable on all nodes, so it isn't saved
+        missing = os.path.join(self.dir, 'missing')
+        r = testlib.post_fail(self.cluster, ENDPOINT, 400,
+                              data={KEY: missing}).json()
+        testlib.assert_in(f"{KEY} - Directory {missing} can't be used on "
+                          "nodes", r['errors'][0])
+        testlib.assert_eq(get_dir(self.cluster), self.dir)
+        self.wait_for_dumps_in_dir(True)
+
+    def wait_for_dumps_in_dir(self, expected):
+        # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
+        # crash dumps to self.dir
+        code = ('Nodes = [ns_server:get_babysitter_node(), node(), '
+                'ns_node_disco:couchdb_node()], '
+                'length([N || N <- Nodes, lists:prefix('
+                f'"{self.dir}/", rpc:call(N, os, getenv, '
+                '["ERL_CRASH_DUMP"]))]).')
+        expected_text = '3' if expected else '0'
+        for node in self.cluster.connected_nodes:
+            testlib.poll_for_condition(
+                lambda: testlib.diag_eval(node, code).text == expected_text,
+                sleep_time=0.5, attempts=20,
+                msg=f'wait for crash dump paths on {node}')
+
+
+def get_dir(cluster):
+    return testlib.get_succ(cluster, ENDPOINT).json().get(KEY)
+
+
+def set_dir(cluster, directory):
+    return testlib.post_succ(cluster, ENDPOINT,
+                             data={KEY: directory}).json()
