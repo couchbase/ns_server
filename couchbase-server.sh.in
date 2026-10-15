@@ -181,13 +181,34 @@ _load_config () {
     fi
 }
 
+# Only dumps with default names (erl_crash.dump.<epoch>.<pid>.<vm>) are pruned.
+# The data dir may also be the custom crash dump directory, and dumps there
+# are rotated by slot, so their names don't sort by age.
 _drop_old_crashdumps () {
-    KEEP="`ls -1 erl_crash.dump.* 2>/dev/null | sort | tail -n 10`"
+    local re='^erl_crash\.dump\.[0-9]+\.[0-9]+\.[a-z_]+$'
+    KEEP="`ls -1 erl_crash.dump.* 2>/dev/null | grep -E "$re" | sort | \
+        tail -n 10`"
     for file in erl_crash.dump.*; do
-        if [[ "$KEEP" != *$file* ]]; then
+        if [[ "$file" =~ $re && "$KEEP" != *$file* ]]; then
             rm -f $file
         fi
     done
+}
+
+# Dumps in a custom crash dump directory are named by the slot instead of the
+# start time, so that dumps of no more than the last CRASH_DUMP_SLOTS starts are
+# kept there without deleting anything. Must match DUMP_SLOTS in
+# crash_dump_mgr.erl
+CRASH_DUMP_SLOTS=10
+
+_rotate_crash_dump_slot () {
+    local file=crash_dump_slot
+    local slot
+    [ -f "$file" ] && read -r slot < "$file"
+    [[ "$slot" =~ ^[0-9]{1,9}$ ]] || slot=0
+    ERL_CRASH_DUMP_SLOT=$((10#$slot % CRASH_DUMP_SLOTS + 1))
+    export ERL_CRASH_DUMP_SLOT
+    echo "$ERL_CRASH_DUMP_SLOT" > "$file"
 }
 
 
@@ -218,6 +239,8 @@ _start() {
     _drop_old_crashdumps
 
     umask 007
+
+    _rotate_crash_dump_slot
 
     exec erl \
         +A 16 \
