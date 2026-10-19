@@ -1047,7 +1047,8 @@ maybe_add_event_log(Settings, Settings) ->
 maybe_add_event_log(OldSettings, NewSettings) ->
     TransformFun = fun (Settings) ->
                            jsonify_audit_settings(
-                             event_log:redact_keys(Settings, [disabled_users]))
+                             event_log:redact_keys(Settings, [disabled_users,
+                                                              enabled_users]))
                    end,
     OldSettingsJSON = [{old_settings, {TransformFun(OldSettings)}}],
     NewSettingsJSON = [{new_settings, {TransformFun(NewSettings)}}],
@@ -1083,6 +1084,8 @@ prepare_audit_setting({disabled, List}) ->
     {disabled, {list, List}};
 prepare_audit_setting({disabled_users, Users}) ->
     {disabled_userids, {list, [get_identity(U) || U <- Users]}};
+prepare_audit_setting({enabled_users, Users}) ->
+    {enabled_userids, {list, [get_identity(U) || U <- Users]}};
 prepare_audit_setting(Setting) ->
     Setting.
 

@@ -351,7 +351,9 @@ sanitize(Config, TagUserTuples) ->
           ({<<"plain">>, V}) ->
               {stop, {<<"plain">>, sanitize_value(V)}};
           ({Key, ListUsers}) when Key =:= disabled_users orelse
-                                  Key =:= disabled_userids ->
+                                  Key =:= disabled_userids orelse
+                                  Key =:= enabled_users orelse
+                                  Key =:= enabled_userids ->
               TaggedUsers = [{tag_user_name(N), Src} || {N, Src} <- ListUsers],
               {stop, {Key, TaggedUsers}};
           ({newURL, _URLBin}) ->

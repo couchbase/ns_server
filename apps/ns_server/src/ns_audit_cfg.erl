@@ -19,7 +19,7 @@
 -export([init/1, handle_call/3, handle_cast/2,
          handle_info/2, terminate/2, code_change/3]).
 
--export([start_link/0, get_global/0, set_global/1, sync_set_global/1,
+-export([start_link/0, get_global/0, sync_set_global/1,
          default_audit_json_path/0, get_log_path/0, get_uid/0,
          maybe_apply_new_keys/0, get_key_ids_in_use/0]).
 
@@ -44,6 +44,10 @@ jsonifier(disabled_userids) ->
     fun (UList) ->
             [{[{user, list_to_binary(N)}, {source, D}]} || {N, D} <- UList]
     end;
+jsonifier(enabled_userids) ->
+    fun (UList) ->
+            [{[{user, list_to_binary(N)}, {domain, D}]} || {N, D} <- UList]
+    end;
 jsonifier(_) ->
     fun functools:id/1.
 
@@ -60,6 +64,7 @@ fields() ->
      descriptors_path,
      sync,
      disabled_userids,
+     enabled_userids,
      uuid,
      filtering_enabled,
      event_states].
@@ -79,9 +84,6 @@ get_global() ->
 
 get_uid() ->
     gen_server:call(?MODULE, get_uid).
-
-set_global(KVList) ->
-    ns_config:set_sub(audit, KVList).
 
 sync_set_global(KVList) ->
     ns_config:set_sub(audit, KVList),
@@ -266,14 +268,26 @@ calculate_event_states(Params) ->
 
 massage_params(Params) ->
     EventStates = calculate_event_states(Params),
-    DisabledUsers = proplists:get_value(disabled_users, Params, []),
 
-    FilteringEnabled = EventStates =/= {[]} orelse DisabledUsers =/= [],
+    %% memcached refuses a config that has both lists. An empty
+    %% enabled_userids audits no user, a missing one audits all of them.
+    UserIds =
+        case proplists:get_value(user_filter_mode, Params, exclude) of
+            include ->
+                {enabled_userids,
+                 proplists:get_value(enabled_users, Params, [])};
+            exclude ->
+                {disabled_userids,
+                 proplists:get_value(disabled_users, Params, [])}
+        end,
+
+    FilteringEnabled = EventStates =/= {[]} orelse
+        UserIds =/= {disabled_userids, []},
 
     NewParams =
         misc:update_proplist(Params, [{event_states, EventStates},
                                       {filtering_enabled, FilteringEnabled},
-                                      {disabled_userids, DisabledUsers}]),
+                                      UserIds]),
 
     UID = integer_to_list(erlang:phash2(NewParams)),
 

@@ -896,6 +896,8 @@
               "rotate_size": 1,
               "log_path": "",
               "disabled_userids": "",
+              "enabled_userids": "",
+              "user_filter_mode": "",
               "disabled": "",
               "enabled": ""
           }

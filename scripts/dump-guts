@@ -529,6 +529,8 @@ sanitize_config(Config) ->
               {stop, {rest_creds, "*****"}};
           ({disabled_users, _ListUsers}) ->
               {stop, {disabled_users, "*****"}};
+          ({enabled_users, _ListUsers}) ->
+              {stop, {enabled_users, "*****"}};
           (Other) ->
               {continue, Other}
       end, Config).

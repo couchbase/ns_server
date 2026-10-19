@@ -59,7 +59,7 @@ handle_post(Req) ->
                   false ->
                       ns_audit:modify_audit_settings(Req, NewKVs,
                                                      OldSettings),
-                      ns_audit_cfg:set_global(NewKVs)
+                      ns_audit_cfg:sync_set_global(NewKVs)
               end,
               menelaus_util:reply(Req, 200)
       end, Req, form, validators(Config)).
@@ -136,7 +136,7 @@ audit_user_exists(Identity) ->
     SpecIds = [{N, local} || N <- memcached_permissions:spec_users()],
     menelaus_users:user_exists(Identity) orelse lists:member(Identity, SpecIds).
 
-jsonifier(disabled_users) ->
+jsonifier(Key) when Key =:= disabled_users; Key =:= enabled_users ->
     fun (UList) ->
             [{[{name, list_to_binary(N)}, {domain, D}]} ||
                  {N, D} = Identity <- UList,
@@ -157,6 +157,10 @@ key_api_to_config(logPath) ->
     log_path;
 key_api_to_config(disabledUsers) ->
     disabled_users;
+key_api_to_config(enabledUsers) ->
+    enabled_users;
+key_api_to_config(userFilterMode) ->
+    user_filter_mode;
 key_api_to_config(pruneAge) ->
     prune_age;
 key_api_to_config(X) when is_atom(X) ->
@@ -174,6 +178,10 @@ key_config_to_api(actually_disabled) ->
     disabled;
 key_config_to_api(disabled_users) ->
     disabledUsers;
+key_config_to_api(enabled_users) ->
+    enabledUsers;
+key_config_to_api(user_filter_mode) ->
+    userFilterMode;
 key_config_to_api(uid) ->
     uid;
 key_config_to_api(prune_age) ->
@@ -202,9 +210,14 @@ pre_process_get(Props) ->
                   end
           end, Descriptors),
 
-    [{actually_disabled, ActuallyDisabled} | Props].
+    Defaults = [KV || cluster_compat_mode:is_cluster_ponyo(),
+                      KV <- [{user_filter_mode, exclude},
+                             {enabled_users, []}]],
+    [{actually_disabled, ActuallyDisabled} |
+     misc:update_proplist(Defaults, Props)].
 
-pre_process_post(Config, Props) ->
+pre_process_post(Config, Props0) ->
+    Props = set_user_filter(stored_user_filter_mode(Config), Props0),
     case proplists:get_value(disabled, Props) of
         undefined ->
             Props;
@@ -220,6 +233,37 @@ pre_process_post(Config, Props) ->
                                  [{enabled, Enabled},
                                   {disabled, lists:sort(Disabled)}])
     end.
+
+%% A request that touches the user filter stores the mode it was validated
+%% against and clears the list that mode ignores, so the stored settings stay
+%% consistent even if two requests race. query and couchdb filter at source on
+%% disabledUsers without knowing the mode, so it must be empty in include mode.
+set_user_filter(StoredMode, Props) ->
+    Touched = lists:any(proplists:is_defined(_, Props),
+                        [userFilterMode, enabledUsers, disabledUsers]),
+    case cluster_compat_mode:is_cluster_ponyo() of
+        false ->
+            %% The validators let through only the defaults, which UI and CLI
+            %% can send whatever the cluster version. Not storing them keeps
+            %% them out of GET until the cluster is upgraded.
+            proplists:delete(userFilterMode,
+                             proplists:delete(enabledUsers, Props));
+        true when Touched ->
+            Mode = proplists:get_value(userFilterMode, Props, StoredMode),
+            misc:update_proplist(Props, [{userFilterMode, Mode},
+                                         {ignored_users(Mode), []}]);
+        true ->
+            Props
+    end.
+
+stored_user_filter_mode(Config) ->
+    {Settings, _} = ns_audit_cfg:read_config(Config),
+    proplists:get_value(user_filter_mode, Settings, exclude).
+
+ignored_users(include) ->
+    disabledUsers;
+ignored_users(exclude) ->
+    enabledUsers.
 
 validate_events(Name, Descriptors, State) ->
     validator:validate(
@@ -274,6 +318,57 @@ validate_users(Name, State) ->
               end
       end, Name, State).
 
+validate_user_filter_mode(State0) ->
+    State = validator:convert(
+              userFilterMode, fun list_to_existing_atom/1,
+              validator:one_of(userFilterMode, [include, exclude], State0)),
+    case cluster_compat_mode:is_cluster_ponyo() of
+        true ->
+            State;
+        false ->
+            %% UI and CLI may send the default whatever the cluster version
+            validator:validate(
+              fun (exclude) ->
+                      ok;
+                  (include) ->
+                      {error, "userFilterMode cannot be include until the "
+                       "cluster is fully upgraded"}
+              end, userFilterMode, State)
+    end.
+
+validate_enabled_users(State) ->
+    case cluster_compat_mode:is_cluster_ponyo() of
+        true ->
+            validate_users(enabledUsers, State);
+        false ->
+            %% UI and CLI may send an empty list whatever the cluster version
+            validator:validate(
+              fun ("") ->
+                      ok;
+                  (_) ->
+                      {error, "enabledUsers cannot be set until the cluster "
+                       "is fully upgraded"}
+              end, enabledUsers, State)
+    end.
+
+%% Users in the list the mode ignores would have no effect, so they are
+%% rejected rather than silently dropped
+validate_ignored_users(StoredMode, State) ->
+    Mode = case validator:get_value(userFilterMode, State) of
+               undefined ->
+                   StoredMode;
+               M ->
+                   M
+           end,
+    Ignored = ignored_users(Mode),
+    validator:validate(
+      fun ([]) ->
+              ok;
+          (_) ->
+              {error, io_lib:format("~s cannot be set when userFilterMode is "
+                                    "~s", [Ignored, Mode])}
+      end, Ignored, State).
+
 known_domains() ->
     ["local", "external", "unknown"].
 
@@ -305,7 +400,10 @@ validators(Config) ->
        end, rotateInterval, _),
      validator:integer(rotateSize, 1024*1024, 500*1024*1024, _),
      validate_events(disabled, Descriptors, _),
+     validate_user_filter_mode(_),
      validate_users(disabledUsers, _),
+     validate_enabled_users(_),
+     validate_ignored_users(stored_user_filter_mode(Config), _),
      validator:integer(pruneAge, 0, ?MAX_32BIT_SIGNED_INT div 60, _),
      validator:no_duplicate_keys(_),
      validator:unsupported(_)].
@@ -344,5 +442,78 @@ relabel_descriptor_test() ->
         ?assertEqual(Props, relabel_descriptor(8266, Props))
     after
         meck:unload(config_profile)
+    end.
+
+set_ponyo(IsPonyo) ->
+    meck:expect(cluster_compat_mode, is_cluster_ponyo, fun () -> IsPonyo end).
+
+set_user_filter_test() ->
+    Alice = {"alice", local},
+    Bob = {"bob", local},
+    Set = fun (Stored, Props) -> lists:sort(set_user_filter(Stored, Props)) end,
+    try
+        meck:new(cluster_compat_mode, [passthrough]),
+        set_ponyo(true),
+        ?assertEqual([{rotateSize, 1}], Set(include, [{rotateSize, 1}])),
+        ?assertEqual([{disabledUsers, []}, {enabledUsers, [Alice]},
+                      {userFilterMode, include}],
+                     Set(include, [{enabledUsers, [Alice]}])),
+        ?assertEqual([{disabledUsers, [Bob]}, {enabledUsers, []},
+                      {userFilterMode, exclude}],
+                     Set(exclude, [{disabledUsers, [Bob]}])),
+        ?assertEqual([{enabledUsers, []}, {userFilterMode, exclude}],
+                     Set(include, [{userFilterMode, exclude}])),
+        ?assertEqual([{disabledUsers, []}, {userFilterMode, include}],
+                     Set(exclude, [{userFilterMode, include}])),
+
+        set_ponyo(false),
+        ?assertEqual([{disabledUsers, [Bob]}],
+                     Set(exclude, [{userFilterMode, exclude},
+                                   {enabledUsers, ""},
+                                   {disabledUsers, [Bob]}]))
+    after
+        meck:unload(cluster_compat_mode)
+    end.
+
+validate_user_filter_test() ->
+    %% External users aren't looked up, so no user storage is needed
+    Validate =
+        fun (Stored, Props) ->
+                validator:handle_proplist(
+                  Props, [validate_user_filter_mode(_),
+                          validate_users(disabledUsers, _),
+                          validate_enabled_users(_),
+                          validate_ignored_users(Stored, _)])
+        end,
+    Bob = {"disabledUsers", "bob/external"},
+    Alice = {"enabledUsers", "alice/external"},
+    try
+        meck:new(cluster_compat_mode, [passthrough]),
+        set_ponyo(true),
+        ?assertEqual({ok, [{userFilterMode, include}]},
+                     Validate(exclude, [{"userFilterMode", "include"}])),
+        ?assertMatch({error, [{"userFilterMode", _}]},
+                     Validate(exclude, [{"userFilterMode", "allow"}])),
+        ?assertMatch({ok, _}, Validate(include, [Alice])),
+        ?assertMatch({error, [{"enabledUsers", _}]},
+                     Validate(exclude, [Alice])),
+        ?assertMatch({error, [{"disabledUsers", _}]},
+                     Validate(include, [Bob])),
+        ?assertMatch({ok, _},
+                     Validate(include, [{"userFilterMode", "exclude"}, Bob])),
+        ?assertMatch({ok, _},
+                     Validate(exclude, [{"userFilterMode", "include"}, Alice,
+                                        {"disabledUsers", ""}])),
+
+        set_ponyo(false),
+        ?assertEqual({ok, [{userFilterMode, exclude}, {enabledUsers, ""}]},
+                     Validate(exclude, [{"userFilterMode", "exclude"},
+                                        {"enabledUsers", ""}])),
+        ?assertMatch({error, [{"userFilterMode", _}]},
+                     Validate(exclude, [{"userFilterMode", "include"}])),
+        ?assertMatch({error, [{"enabledUsers", _}]},
+                     Validate(exclude, [Alice]))
+    after
+        meck:unload(cluster_compat_mode)
     end.
 -endif.
