@@ -11,7 +11,8 @@
 %% and ns_couchdb) to the cluster wide crash dump directory. The VM reads
 %% ERL_CRASH_DUMP only when writing a dump, so changing it at runtime is
 %% enough. If the directory is not usable on this node, the default location
-%% is used. The directory is rechecked periodically.
+%% is used. The directory is rechecked periodically and problems are reported
+%% via alerts.
 -module(crash_dump_mgr).
 
 -behaviour(gen_server).
@@ -22,7 +23,8 @@
 %% API
 -export([start_link/0,
          get_dir/0,
-         check_dir_on_nodes/2]).
+         check_dir_on_nodes/2,
+         get_local_problems/0]).
 
 %% RPC from ns_server node
 -export([set_local_dump_path/1]).
@@ -76,6 +78,19 @@ check_dir_on_nodes(Nodes, Dir) ->
                            "on ~p: ~p", [Dir, N, Error]),
               {N, unknown}
       end, Bad).
+
+%% Returns the configured directory and the problems with applying it on
+%% this node.
+-spec get_local_problems() -> {string() | undefined, [term()]}.
+get_local_problems() ->
+    try ets:lookup(?MODULE, status) of
+        [{status, Status}] ->
+            Status;
+        [] ->
+            {undefined, []}
+    catch error:badarg ->
+            {undefined, []}
+    end.
 
 %% gen_server callbacks
 init([]) ->

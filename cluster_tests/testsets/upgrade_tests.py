@@ -80,7 +80,8 @@ class AlertsUpgradeChecksFrom80(_AlertsUpgradeChecks):
         'cont_backup_event_failed',
         'cont_backup_gaps',
         'crl_expires_soon',
-        'crl_unusable']
+        'crl_unusable',
+        'crash_dump_location']
 
 
 class AlertsUpgradeChecksFrom76(_AlertsUpgradeChecks):
@@ -103,7 +104,8 @@ class AlertsUpgradeChecksFrom76(_AlertsUpgradeChecks):
         'disk_guardrail',
         'stuck_rebalance',
         'crl_expires_soon',
-        'crl_unusable']
+        'crl_unusable',
+        'crash_dump_location']
 
 
 class _BucketSettingsUpgradeChecks(UpgradeCheckSuite,

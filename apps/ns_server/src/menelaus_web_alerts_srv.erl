@@ -42,6 +42,7 @@
          alert_keys_added_in_79/0,
          alert_keys_default/0,
          alert_keys_added_in_85/0,
+         alert_keys_added_in_ponyo/0,
          alert_keys_all/0]).
 
 %% @doc Hold client state for any alerts that need to be shown in
@@ -189,6 +190,8 @@ short_description(cont_backup_event_failed) ->
     "Failure processing a continuous backup event";
 short_description(cont_backup_gaps) ->
     "Continuous backup missed some data";
+short_description(crash_dump_location) ->
+    "Erlang crash dump location can't be applied";
 short_description(Other) ->
     %% this case is needed for tests to work
     couch_util:to_list(Other).
@@ -308,6 +311,11 @@ errors(backup_failure) ->
     "information.";
 errors(cont_backup_event_failed) ->
     "Continuous backup on bucket '~s' failed to process an event '~s'.";
+errors(crash_dump_dir_unusable) ->
+    "Erlang crash dump directory ~ts can't be used on node ~s (~p). Crash "
+        "dumps are written to the default location on this node.";
+errors(crash_dump_vm_path_failed) ->
+    "Failed to set Erlang crash dump location for ~s on node ~s (~p).";
 errors(cont_backup_gaps) ->
     "Continuous backup on bucket '~s' failed to backup some data. Some "
     "timestamps will not be restorable. To restore to timestamps after "
@@ -594,6 +602,12 @@ alert_keys_added_in_85() ->
      crl_expires_soon,
      crl_unusable].
 
+%% These keys should be moved to alert_keys_default/0 when ponyo is the lowest
+%% supported release
+-spec alert_keys_added_in_ponyo() -> [atom()].
+alert_keys_added_in_ponyo() ->
+    [crash_dump_location].
+
 -spec alert_keys_disabled_by_default() -> [atom()].
 alert_keys_disabled_by_default() ->
     [stuck_rebalance, indexer_diverging_replicas, indexer_lost_replicas].
@@ -604,7 +618,7 @@ alert_keys_disabled_by_default() ->
 -spec alert_keys_all() -> [atom()].
 alert_keys_all() ->
     alert_keys_default() ++ alert_keys_added_in_85() ++
-        alert_keys_disabled_by_default().
+        alert_keys_added_in_ponyo() ++ alert_keys_disabled_by_default().
 
 %% @doc Sends any previously queued email alerts. Generally called when we first
 %% enable the email alerts and we need to flush any existing alerts that haven't
@@ -641,7 +655,8 @@ global_checks() ->
      stuck_rebalance, memcached_connections, disk_guardrail,
      indexer_diverging_replicas, xdcr_replication_deleted, encr_at_rest,
      cm_bucket_autoreprovision_total, indexer_lost_replicas,
-     backup_failure, cont_backup_event_failed].
+     backup_failure, cont_backup_event_failed,
+     crash_dump_location].
 
 %% @doc fires off various checks
 check_alerts(Opaque, Hist, Stats) ->
@@ -683,6 +698,24 @@ check(disk_usage_analyzer_stuck, Opaque, _History, _Stats) ->
                         Missed + 1
                 end,
     dict:store(disk_usage_missed_checks, NewMissed, Opaque);
+
+check(crash_dump_location, Opaque, _History, _Stats) ->
+    {Dir, Problems} = crash_dump_mgr:get_local_problems(),
+    lists:foreach(
+      fun ({dir, Reason}) ->
+              %% fmt_to_bin/2 can't handle non-latin1 directory names
+              Msg = unicode:characters_to_binary(
+                      io_lib:format(errors(crash_dump_dir_unusable),
+                                    [Dir, node(), Reason])),
+              global_alert({crash_dump_location, dir}, Msg);
+          ({vm, VM, Error}) ->
+              Msg = fmt_to_bin(errors(crash_dump_vm_path_failed),
+                               [VM, node(), Error]),
+              global_alert({crash_dump_location, {vm, VM}}, Msg);
+          (_) ->
+              ok
+      end, Problems),
+    Opaque;
 
 %% @doc check the capacity of the drives used for db and log files
 check(disk, Opaque, _History, _Stats) ->
@@ -1971,9 +2004,15 @@ fmt_to_bin(Str, Args) ->
     list_to_binary(lists:flatten(io_lib:format(Str, Args))).
 
 
+%% Messages may contain non-latin1 characters (e.g. in directory names)
 -spec to_str(binary() | string()) -> string().
 to_str(Msg) when is_binary(Msg) ->
-    binary_to_list(Msg);
+    case unicode:characters_to_list(Msg) of
+        Str when is_list(Str) ->
+            Str;
+        _ ->
+            binary_to_list(Msg)
+    end;
 to_str(Msg) ->
     Msg.
 
@@ -2113,6 +2152,45 @@ handle_settings_alerts_limits_post(Req) ->
 -ifdef(TEST).
 %% Cant currently test the alert timeouts as would need to mock
 %% calls to the archiver
+crash_dump_location_test__() ->
+    meck:new(crash_dump_mgr),
+    meck:expect(crash_dump_mgr, get_local_problems,
+                fun () ->
+                        {"/dumps/\x{444}", [{dir, not_writable},
+                                             {vm, "ns_couchdb", nodedown},
+                                             unmanaged]}
+                end),
+    {ok, Pid} = ?MODULE:start_link(),
+    try
+        Opaque = dict:new(),
+        ?assertEqual(Opaque, check(crash_dump_location, Opaque, [], [])),
+        {Alerts, _} =
+            misc:poll_for_condition(
+              fun () ->
+                      case ?MODULE:fetch_alerts() of
+                          {[_, _], _} = R -> R;
+                          _ -> false
+                      end
+              end, 30000, 100),
+        Node = node(),
+        DirMsg = unicode:characters_to_binary(
+                   io_lib:format("Erlang crash dump directory /dumps/\x{444} "
+                                 "can't be used on node ~s (not_writable). "
+                                 "Crash dumps are written to the default "
+                                 "location on this node.", [Node])),
+        VMMsg = list_to_binary(
+                  io_lib:format("Failed to set Erlang crash dump location for "
+                                "ns_couchdb on node ~s (nodedown).", [Node])),
+        ?assertEqual(
+           lists:sort([{{{crash_dump_location, dir}, Node}, DirMsg},
+                       {{{crash_dump_location, {vm, "ns_couchdb"}}, Node},
+                        VMMsg}]),
+           lists:sort([{K, M} || {K, M, _, _} <- Alerts]))
+    after
+        misc:unlink_terminate_and_wait(Pid, shutdown),
+        meck:unload(crash_dump_mgr)
+    end.
+
 run_basic_test_do() ->
     MyNode = node(),
 
@@ -2154,7 +2232,8 @@ all_test_() ->
       fun check_index_rebalance_progress_test__/0,
       fun crl_aggregation_test__/0,
       fun crl_unusable_alert_test__/0,
-      fun crl_format_test__/0]}.
+      fun crl_format_test__/0,
+      fun crash_dump_location_test__/0]}.
 
 test_setup() ->
     ok = meck:new(basic_test_modules(), [passthrough]),
@@ -2428,5 +2507,10 @@ check_global_stat_increased_missing_stat_test() ->
     ?assertEqual(Seen, check_global_stat_increased([], Stat, Seen)),
     ?assertEqual(Seen, check_global_stat_increased([{"@global", []}], Stat,
                                                    Seen)).
+
+to_str_test() ->
+    ?assertEqual("/d\x{444}", to_str(<<"/d", 1092/utf8>>)),
+    ?assertEqual([$/, 255], to_str(<<"/", 255>>)),
+    ?assertEqual("str", to_str("str")).
 
 -endif.

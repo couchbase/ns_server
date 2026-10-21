@@ -34,7 +34,8 @@
          get_config/0,
          config_upgrade_to_76/1,
          config_upgrade_to_79/1,
-         config_upgrade_to_85/1]).
+         config_upgrade_to_85/1,
+         config_upgrade_to_ponyo/1]).
 
 -export([category_bin/1]).
 
@@ -327,6 +328,16 @@ config_upgrade_to_85(Config) ->
                  add_proplist_list_elem(pop_up_alerts, Alert, _)]
         end, menelaus_web_alerts_srv:alert_keys_added_in_85() ++
             cb_cluster_secrets:alert_keys_added_in_85())).
+
+config_upgrade_to_ponyo(Config) ->
+    {value, EmailAlerts} = ns_config:search(Config, email_alerts),
+    upgrade_alerts(
+      EmailAlerts,
+      lists:flatmap(
+        fun (Alert) ->
+                [add_proplist_list_elem(alerts, Alert, _),
+                 add_proplist_list_elem(pop_up_alerts, Alert, _)]
+        end, menelaus_web_alerts_srv:alert_keys_added_in_ponyo())).
 
 move_memory_alert_email_alerts(Key, NsConfigKey, PList) ->
     {case ns_config:read_key_fast(NsConfigKey, true) of
@@ -979,4 +990,13 @@ config_upgrade_to_85_test() ->
                      encr_at_rest_key_test_failed, ip, time_out_of_sync,
                      xdcr_replication_deleted]}]}],
     ?assertEqual(Expected1, config_upgrade_to_85(Config1)).
+
+config_upgrade_to_ponyo_test() ->
+    Config1 =
+        [#{email_alerts => [{pop_up_alerts, [ip, disk]},
+                            {alerts, [ip, time_out_of_sync]}]}],
+    Expected1 = [{set, email_alerts,
+                  [{pop_up_alerts, [crash_dump_location, disk, ip]},
+                   {alerts, [crash_dump_location, ip, time_out_of_sync]}]}],
+    ?assertEqual(Expected1, config_upgrade_to_ponyo(Config1)).
 -endif.

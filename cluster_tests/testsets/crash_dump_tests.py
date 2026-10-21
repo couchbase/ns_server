@@ -7,6 +7,7 @@
 # will be governed by the Apache License, Version 2.0, included in the file
 # licenses/APL2.txt.
 import os
+import re
 import shutil
 import tempfile
 
@@ -28,6 +29,7 @@ class CrashDumpTests(testlib.BaseTestSet):
     def teardown(self):
         set_dir(self.cluster, '')
         shutil.rmtree(self.dir, ignore_errors=True)
+        reset_alerts(self.cluster)
 
     def test_teardown(self):
         # So that a failed test doesn't leave the directory set for the next
@@ -67,6 +69,33 @@ class CrashDumpTests(testlib.BaseTestSet):
         testlib.assert_eq(get_dir(self.cluster), self.dir)
         self.wait_for_dumps_in_dir(True)
 
+    def missing_dir_alert_test(self):
+        removed = os.path.join(self.dir, 'removed')
+        os.mkdir(removed)
+        set_dir(self.cluster, removed)
+        # Applying writes a probe file there, so wait for it to finish
+        self.wait_for_dumps_in_dir(True)
+        shutil.rmtree(removed)
+        for node in self.cluster.connected_nodes:
+            testlib.diag_eval(node, 'crash_dump_mgr ! apply_dir')
+
+        expected = re.compile(
+            f'Erlang crash dump directory {re.escape(removed)} can\'t be '
+            'used on node .+ \\(does_not_exist\\)')
+
+        def alerted_nodes():
+            for node in self.cluster.connected_nodes:
+                testlib.diag_eval(node,
+                                  'menelaus_web_alerts_srv ! check_alerts')
+            alerts = testlib.get_succ(self.cluster,
+                                      '/pools/default').json()['alerts']
+            return len([a for a in alerts if expected.match(a['msg'])])
+
+        testlib.poll_for_condition(
+            lambda: alerted_nodes() == len(self.cluster.connected_nodes),
+            sleep_time=1, attempts=30,
+            msg='wait for crash dump directory alerts')
+
     def wait_for_dumps_in_dir(self, expected):
         # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
         # crash dumps to self.dir
@@ -81,6 +110,11 @@ class CrashDumpTests(testlib.BaseTestSet):
                 lambda: testlib.diag_eval(node, code).text == expected_text,
                 sleep_time=0.5, attempts=20,
                 msg=f'wait for crash dump paths on {node}')
+
+
+def reset_alerts(cluster):
+    for node in cluster.connected_nodes:
+        testlib.diag_eval(node, 'menelaus_web_alerts_srv:reset().')
 
 
 def get_dir(cluster):
