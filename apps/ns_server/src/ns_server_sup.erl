@@ -34,7 +34,8 @@ node_name_changed() ->
     case whereis(?MODULE) of
         Pid when is_pid(Pid) ->
             {ok, _} = restartable:restart(Pid, ns_doctor_sup),
-            {ok, _} = restartable:restart(Pid, leader_services_sup);
+            {ok, _} = restartable:restart(Pid, leader_services_sup),
+            crash_dump_mgr:node_name_changed();
         undefined ->
             %% ns_server_sup has not started yet, no need to restart anything
             ok

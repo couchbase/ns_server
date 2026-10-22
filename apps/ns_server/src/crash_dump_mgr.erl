@@ -23,7 +23,8 @@
 -export([start_link/0,
          get_dir/0,
          check_dir_on_nodes/2,
-         get_local_problems/0]).
+         get_local_problems/0,
+         node_name_changed/0]).
 
 %% RPC from ns_server node
 -export([set_local_dump_path/1,
@@ -94,6 +95,17 @@ get_local_problems() ->
             {undefined, []}
     catch error:badarg ->
             {undefined, []}
+    end.
+
+%% Dump names contain the node name, so paths must be updated
+-spec node_name_changed() -> ok.
+node_name_changed() ->
+    case whereis(?MODULE) of
+        undefined ->
+            ok;
+        Pid ->
+            Pid ! apply_dir,
+            ok
     end.
 
 %% gen_server callbacks
@@ -279,8 +291,8 @@ apply_dir(Lingering) ->
         undefined ->
             %% During node rename node() is nonode@nohost for a moment, so the
             %% node keys aren't found. Crashing would restart us in a loop
-            %% until ns_server_sup gives up. The next recheck applies the
-            %% location.
+            %% until ns_server_sup gives up. The location is reapplied once
+            %% the rename completes.
             Lingering;
         UUID ->
             apply_dir(binary_to_list(UUID), Lingering)
