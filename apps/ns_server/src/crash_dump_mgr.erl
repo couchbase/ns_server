@@ -29,6 +29,10 @@
 -export([set_local_dump_path/1,
          check_dir/1]).
 
+%% Called when spawning ns_server and ns_couchdb VMs
+-export([child_env/2,
+         child_dump_path/2]).
+
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -372,6 +376,37 @@ set_local_dump_path(Path) ->
             {changed, Old}
     end.
 
+%% A restarted VM gets its path only once this process is up, so until then
+%% it uses the path derived from its parent's one, which is kept up to date.
+%% Port specs may be built once and reused on restarts, so the path is computed
+%% by ns_port_server on every start.
+-spec child_env(string(), string()) ->
+          [{string(), {dynamic, {module(), atom(), list()}}}].
+child_env(Parent, Child) ->
+    case os:getenv("ERL_CRASH_DUMP_BASE") of
+        false ->
+            [];
+        _ ->
+            [{"ERL_CRASH_DUMP",
+              {dynamic, {?MODULE, child_dump_path, [Parent, Child]}}}]
+    end.
+
+-spec child_dump_path(string(), string()) -> string().
+child_dump_path(Parent, Child) ->
+    child_dump_path(os:getenv("ERL_CRASH_DUMP"),
+                    os:getenv("ERL_CRASH_DUMP_BASE"), Parent, Child).
+
+child_dump_path(ParentPath, Base, Parent, Child) ->
+    ParentSuffix = "." ++ Parent,
+    case is_list(ParentPath) andalso lists:suffix(ParentSuffix, ParentPath) of
+        true ->
+            lists:sublist(ParentPath,
+                          length(ParentPath) - length(ParentSuffix)) ++
+                "." ++ Child;
+        false ->
+            Base ++ "." ++ Child
+    end.
+
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
@@ -390,6 +425,27 @@ dump_path_test() ->
                      lists:duplicate(59, $h) ++ ".u.ns_server",
                  dump_path("/dumps", "/data/erl_crash.dump.1.2", "3", LongNode,
                            "u", "ns_server")).
+
+child_dump_path_test() ->
+    ?assertEqual("/dumps/erl_crash.dump.1.2.ns_1@h.ns_server",
+                 child_dump_path("/dumps/erl_crash.dump.1.2.ns_1@h.babysitter",
+                                 "erl_crash.dump.1.2", "babysitter",
+                                 "ns_server")),
+    ?assertEqual("erl_crash.dump.1.2.ns_couchdb",
+                 child_dump_path("erl_crash.dump.1.2.ns_server",
+                                 "erl_crash.dump.1.2", "ns_server",
+                                 "ns_couchdb")),
+    ?assertEqual("erl_crash.dump.1.2.ns_server",
+                 child_dump_path("/other", "erl_crash.dump.1.2",
+                                 "babysitter", "ns_server")),
+    ?assertEqual("erl_crash.dump.1.2.ns_server",
+                 child_dump_path(false, "erl_crash.dump.1.2", "babysitter",
+                                 "ns_server")),
+    %% Decomposed e with acute accent is one grapheme but two characters
+    ?assertEqual("/e\x{301}/erl_crash.dump.1.2.ns_1@h.u.ns_server",
+                 child_dump_path("/e\x{301}/erl_crash.dump.1.2.ns_1@h.u."
+                                 "babysitter", "erl_crash.dump.1.2",
+                                 "babysitter", "ns_server")).
 
 check_dir_on_down_node_test() ->
     fake_ns_config:setup(),

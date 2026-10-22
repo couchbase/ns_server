@@ -143,12 +143,7 @@ create_erl_node_spec(Type, Args, EnvArgsVar, ErlangArgs) ->
     ErlPath = filename:join([hd(proplists:get_value(root, init:get_arguments())),
                              "bin", "erl"]),
 
-    Env0 = case os:getenv("ERL_CRASH_DUMP_BASE") of
-               false ->
-                   [];
-               Base ->
-                   [{"ERL_CRASH_DUMP", Base ++ "." ++ atom_to_list(Type)}]
-           end,
+    Env0 = crash_dump_mgr:child_env("ns_server", atom_to_list(Type)),
 
     Env = [{EnvArgsVar, misc:inspect_term(EnvArgs)} | Env0],
 

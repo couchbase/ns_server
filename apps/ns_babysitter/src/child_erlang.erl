@@ -81,12 +81,7 @@ open_port_args() ->
     ErlPath = filename:join([hd(proplists:get_value(root, init:get_arguments())),
                              "bin", "erl"]),
 
-    Env0 = case os:getenv("ERL_CRASH_DUMP_BASE") of
-               false ->
-                   [];
-               Base ->
-                   [{"ERL_CRASH_DUMP", Base ++ ".ns_server"}]
-           end,
+    Env0 = crash_dump_mgr:child_env("babysitter", "ns_server"),
     Env = [{"NS_SERVER_BABYSITTER_PID", os:getpid()},
            {"CHILD_ERLANG_ENV_ARGS", misc:inspect_term(AppEnvArgs)} | Env0],
     Cookie = atom_to_binary(erlang:get_cookie()),
