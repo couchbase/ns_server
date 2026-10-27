@@ -405,7 +405,11 @@ extract_connect_options(URL, SSOOpts) ->
         end ++ AddrSettings,
 
     ExtraOpts = proplists:get_value(md_tls_extra_opts, SSOOpts),
-    misc:update_proplist_relaxed(Opts, ExtraOpts).
+    Opts2 = misc:update_proplist_relaxed(Opts, ExtraOpts),
+    case URL of
+        "https://" ++ _ -> ns_ssl_services_setup:maybe_add_tls13_groups(Opts2);
+        "http://" ++ _ -> Opts2
+    end.
 
 load_and_cache_idp_metadata(URL, Opts) ->
     {_, ExtraFPs} = proplists:get_value(trusted_fingerprints, Opts),

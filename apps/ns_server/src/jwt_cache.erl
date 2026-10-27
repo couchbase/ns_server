@@ -247,7 +247,11 @@ extract_connect_options(URL, IssuerProps) ->
         end ++ AddrSettings,
 
     ExtraOpts = maps:get(jwks_uri_tls_extra_opts, IssuerProps, []),
-    misc:update_proplist_relaxed(Opts, ExtraOpts).
+    Opts2 = misc:update_proplist_relaxed(Opts, ExtraOpts),
+    case URL of
+        "https://" ++ _ -> ns_ssl_services_setup:maybe_add_tls13_groups(Opts2);
+        "http://" ++ _ -> Opts2
+    end.
 
 -spec fetch_jwks(IssuerProps :: map()) ->
           {Json :: binary(), MaxAge :: integer() | undefined} | {error, term()}.
