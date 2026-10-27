@@ -350,6 +350,9 @@ sanitize(Config, TagUserTuples) ->
               {stop, {?OLD_HASH_KEY, sanitize_value(V)}};
           ({<<"plain">>, V}) ->
               {stop, {<<"plain">>, sanitize_value(V)}};
+          %% Hashed rather than masked so nodes can still be compared
+          ({scramsha_fallback_salt, Salt}) when is_binary(Salt) ->
+              {stop, {scramsha_fallback_salt, sanitize_value(Salt)}};
           ({Key, ListUsers}) when Key =:= disabled_users orelse
                                   Key =:= disabled_userids orelse
                                   Key =:= enabled_users orelse
@@ -607,6 +610,7 @@ sanitize_test() ->
               {{metakv, <<"/sensitive">>},
                with_vclock({?METAKV_SENSITIVE, <<"secret">>})},
               {{metakv, <<"/plain">>}, with_vclock(<<"visible">>)},
+              {scramsha_fallback_salt, with_vclock(<<"salt">>)},
               {rest_creds, with_vclock([{user, "admin"},
                                         {password, "secret"}])},
               %% Props in both shapes, as they are tagged by a pass of their
@@ -627,6 +631,9 @@ sanitize_test() ->
     %% A metakv value that was never marked sensitive is untouched
     ?assertMatch([_VClock | <<"visible">>],
                  proplists:get_value({metakv, <<"/plain">>}, SanitizedList)),
+
+    ?assertMatch([_VClock | {sanitized, _}],
+                 proplists:get_value(scramsha_fallback_salt, SanitizedList)),
 
     %% A sensitive tuple nested in a value is sanitized on its own
     %% key, not on the config key
