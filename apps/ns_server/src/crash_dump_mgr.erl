@@ -115,6 +115,8 @@ init([]) ->
     self() ! apply_dir,
     %% lingering: {Dir, Port} of the last check of Dir, if it timed out and
     %% hasn't exited yet
+    %% saved_location: the location last saved, so that it isn't saved on
+    %% every recheck. Absent at first, so that the first apply saves it.
     {ok, #{timer => undefined, lingering => undefined}}.
 
 handle_call(Request, _From, State) ->
@@ -125,14 +127,14 @@ handle_cast(Msg, State) ->
     ?log_warning("Unexpected cast: ~p", [Msg]),
     {noreply, State}.
 
-handle_info(apply_dir, #{timer := TRef, lingering := Lingering} = State) ->
+handle_info(apply_dir, #{timer := TRef} = State) ->
     %% Cancel before flushing, so the timer can't fire in between
     TRef =:= undefined orelse erlang:cancel_timer(TRef),
     misc:flush(apply_dir),
-    NewLingering = apply_dir(Lingering),
+    NewState = apply_dir(State),
     %% Catches the directory going away or becoming usable
     NewTRef = erlang:send_after(?RECHECK_INTERVAL, self(), apply_dir),
-    {noreply, State#{timer => NewTRef, lingering => NewLingering}};
+    {noreply, NewState#{timer => NewTRef}};
 handle_info({Port, {exit_status, _}}, #{lingering := {_Dir, Port}} = State) ->
     {noreply, State#{lingering => undefined}};
 %% From a check that timed out
@@ -286,36 +288,38 @@ effective_dir(Dir, undefined) ->
             {undefined, [{dir, Reason}], undefined}
     end.
 
-apply_dir(Lingering) ->
+apply_dir(State) ->
     case ns_config:search_node_with_default(uuid, undefined) of
         undefined ->
             %% During node rename node() is nonode@nohost for a moment, so the
             %% node keys aren't found. Crashing would restart us in a loop
             %% until ns_server_sup gives up. The location is reapplied once
             %% the rename completes.
-            Lingering;
+            State;
         UUID ->
-            apply_dir(binary_to_list(UUID), Lingering)
+            apply_dir(binary_to_list(UUID), State)
     end.
 
-apply_dir(UUID, Lingering) ->
+apply_dir(UUID, #{lingering := Lingering} = State) ->
     Dir = get_dir(),
-    {Problems, NewLingering} =
+    {Problems, NewState} =
         %% Without ERL_CRASH_DUMP_BASE we don't know the default dump names
         case os:getenv("ERL_CRASH_DUMP_BASE") of
             false ->
-                {[unmanaged], Lingering};
+                {[unmanaged], State};
             Base ->
-                {Effective, DirProblems, NewLingering0} =
+                {Effective, DirProblems, NewLingering} =
                     effective_dir(Dir, Lingering),
-                {DirProblems ++
+                VMProblems =
                     [{vm, Suffix, Error} ||
                         {Node, Suffix} <- vms(),
                         {error, Error} <-
                             [set_dump_path(
                                Node, dump_path(Effective, Base, slot(),
                                                node(), UUID, Suffix))]],
-                 NewLingering0}
+                {DirProblems ++ VMProblems,
+                 save_location(location(Effective, node(), UUID),
+                               State#{lingering => NewLingering})}
         end,
     Status = {Dir, Problems},
     case ets:lookup(?MODULE, status) of
@@ -327,7 +331,41 @@ apply_dir(UUID, Lingering) ->
                              [Dir, Problems]),
             ets:insert(?MODULE, {status, Status})
     end,
-    NewLingering.
+    NewState.
+
+%% couchbase-server.sh reads it, so that the VMs write dumps to the directory
+%% even if they crash before it is applied
+location_file() ->
+    filename:join(path_config:component_path(data, "config"),
+                  "crash_dump_location").
+
+%% The directory goes last, so that it may contain any characters
+location(undefined, _Node, _UUID) ->
+    undefined;
+location(Dir, Node, UUID) ->
+    unicode:characters_to_binary([node_file_name(Node), ".", UUID, "\n", Dir]).
+
+save_location(Location, #{saved_location := Location} = State) ->
+    State;
+save_location(Location, State) ->
+    case write_location(Location) of
+        ok ->
+            State#{saved_location => Location};
+        {error, Reason} ->
+            ?log_warning("Failed to save erlang crash dump location to ~p: ~p",
+                         [location_file(), Reason]),
+            State
+    end.
+
+write_location(undefined) ->
+    case file:delete(location_file()) of
+        {error, enoent} ->
+            ok;
+        Res ->
+            Res
+    end;
+write_location(Location) ->
+    misc:atomic_write_file(location_file(), Location).
 
 vms() ->
     [{ns_server:get_babysitter_node(), "babysitter"},
@@ -432,6 +470,11 @@ child_dump_path(ParentPath, Base, Parent, Child) ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+location_test() ->
+    ?assertEqual(undefined, location(undefined, 'ns_1@h', "u")),
+    ?assertEqual(<<"ns_1@__1.u\n/d\nmps_"/utf8, 1092/utf8>>,
+                 location("/d\nmps_" ++ [1092], 'ns_1@::1', "u")).
 
 dump_path_test() ->
     ?assertEqual("erl_crash.dump.1.2.ns_server",

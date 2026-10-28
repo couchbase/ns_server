@@ -211,6 +211,20 @@ _rotate_crash_dump_slot () {
     echo "$ERL_CRASH_DUMP_SLOT" > "$file"
 }
 
+# Saved by ns_server, so that the VMs write dumps to the custom directory even
+# if they crash before ns_server applies it. The directory isn't checked, as
+# that could block the start on a hung mount.
+_apply_saved_crash_dump_location () {
+    local file="$CB_DATA_DIR/config/crash_dump_location"
+    local tag dir
+    if [ -f "$file" ]; then
+        { read -r tag; dir="$(cat)"; } < "$file"
+        if [ -n "$tag" ] && [ -n "$dir" ]; then
+            ERL_CRASH_DUMP="${dir%/}/erl_crash.dump.$ERL_CRASH_DUMP_SLOT.$tag.babysitter"
+        fi
+    fi
+}
+
 
 _start() {
     _validate_cpu_microarchitecture
@@ -241,6 +255,7 @@ _start() {
     umask 007
 
     _rotate_crash_dump_slot
+    _apply_saved_crash_dump_location
 
     exec erl \
         +A 16 \

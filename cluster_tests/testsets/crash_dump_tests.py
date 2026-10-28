@@ -50,11 +50,13 @@ class CrashDumpTests(testlib.BaseTestSet):
         testlib.assert_eq(r, [])
         testlib.assert_eq(get_dir(self.cluster), self.dir)
         self.wait_for_dumps_in_dir(True)
+        self.wait_for_saved_location(True)
 
         r = set_dir(self.cluster, '')
         testlib.assert_eq(r, [])
         testlib.assert_eq(get_dir(self.cluster), None)
         self.wait_for_dumps_in_dir(False)
+        self.wait_for_saved_location(False)
 
     def missing_dir_test(self):
         set_dir(self.cluster, self.dir)
@@ -110,6 +112,23 @@ class CrashDumpTests(testlib.BaseTestSet):
                 lambda: testlib.diag_eval(node, code).text == expected_text,
                 sleep_time=0.5, attempts=20,
                 msg=f'wait for crash dump paths on {node}')
+
+    def wait_for_saved_location(self, expected):
+        expected_text = f'<<"{self.dir}">>' if expected else 'none'
+        for node in self.cluster.connected_nodes:
+            testlib.poll_for_condition(
+                lambda: saved_location(node) == expected_text,
+                sleep_time=0.5, attempts=20,
+                msg=f'wait for saved crash dump location on {node}')
+
+
+# The location couchbase-server.sh applies on start
+def saved_location(node):
+    code = ('case file:read_file(filename:join(path_config:component_path('
+            'data, "config"), "crash_dump_location")) of '
+            '{ok, B} -> [_, Dir] = string:split(B, "\\n"), Dir; '
+            '{error, enoent} -> none end.')
+    return testlib.diag_eval(node, code).text
 
 
 def reset_alerts(cluster):
