@@ -252,8 +252,9 @@ ADD_SUBDIRECTORY (deps)
 # vbmap computes bucket vbucket maps, so a product without buckets may leave
 # it out of its manifest. tlm adds it after ns_server, so test for the
 # checkout rather than the target
-SET (_ns_server_deps couchdb kv_mappings ns_goport ns_gosecrets)
-SET (_ns_test_binary_deps gosecrets goport sigar)
+SET (_ns_server_deps couchdb kv_mappings ns_goport ns_gosecrets
+     ns_crash_dump_dir_check)
+SET (_ns_test_binary_deps gosecrets goport sigar crash_dump_dir_check)
 IF (EXISTS "${PROJECT_SOURCE_DIR}/../vbmap")
   LIST (APPEND _ns_server_deps vbmap)
   LIST (APPEND _ns_test_binary_deps vbmap)

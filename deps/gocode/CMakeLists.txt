@@ -12,6 +12,7 @@ set(_builds
     "with_install_path ns_goport goport bin"
     "with_install_path ns_generate_cert generate_cert bin"
     "with_install_path ns_godu godu bin/priv"
+    "with_install_path ns_crash_dump_dir_check crash_dump_dir_check bin"
     "with_install_path ns_gosecrets gosecrets bin"
     "with_install_path ns_generate_hash generate_hash bin"
     "with_install_path chunked_reader chunked_reader bin/priv"

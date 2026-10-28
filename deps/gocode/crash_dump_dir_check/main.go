@@ -1,0 +1,73 @@
+// @author Couchbase <info@couchbase.com>
+// @copyright 2026-Present Couchbase, Inc.
+//
+// Use of this software is governed by the Business Source License included in
+// the file licenses/BSL-Couchbase.txt.  As of the Change Date specified in that
+// file, in accordance with the Business Source License, use of this software
+// will be governed by the Apache License, Version 2.0, included in the file
+// licenses/APL2.txt.
+
+// Checks that erlang crash dumps can be written to a directory. Run by
+// crash_dump_mgr in a separate OS process, since file calls on a hung
+// filesystem may never return.
+//
+// Usage: crash_dump_dir_check <dir> <probe file name>
+//
+// Prints ok, does_not_exist, not_a_directory, path_too_long, not_writable or,
+// if the directory can't be examined, the errno name (e.g. eacces).
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+func check(dir, probe string) string {
+	info, err := os.Stat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "does_not_exist"
+	case err != nil:
+		return errnoName(err)
+	case !info.IsDir():
+		return "not_a_directory"
+	}
+
+	// The access bits don't reflect ACLs, so the only reliable check is to
+	// create a file. It is created exclusively, so that a symlink planted by
+	// others who can write to the directory isn't followed.
+	path := filepath.Join(dir, probe)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if isNameTooLong(err) {
+		return "path_too_long"
+	} else if err != nil {
+		return "not_writable"
+	}
+	f.Close()
+	os.Remove(path)
+	return "ok"
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr,
+			"usage: crash_dump_dir_check <dir> <probe file name>")
+		os.Exit(2)
+	}
+
+	result := make(chan string, 1)
+	go func() {
+		result <- check(os.Args[1], os.Args[2])
+	}()
+	go func() {
+		// The caller writes to stdin or closes it when it gives up on the
+		// check. Exiting aborts a file call that is stuck on a hung
+		// filesystem, if the filesystem allows it.
+		os.Stdin.Read(make([]byte, 1))
+		os.Exit(1)
+	}()
+	fmt.Println(<-result)
+}

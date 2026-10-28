@@ -18,7 +18,6 @@
 -behaviour(gen_server).
 
 -include("ns_common.hrl").
--include_lib("kernel/include/file.hrl").
 
 %% API
 -export([start_link/0,
@@ -27,13 +26,16 @@
          get_local_problems/0]).
 
 %% RPC from ns_server node
--export([set_local_dump_path/1]).
+-export([set_local_dump_path/1,
+         check_dir/1]).
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(RPC_TIMEOUT, ?get_timeout(rpc, 5000)).
 -define(CHECK_TIMEOUT, ?get_timeout(check, 5000)).
+%% Shorter than CHECK_TIMEOUT, so the caller gets the timeout as the reason
+-define(DIR_TIMEOUT, ?get_timeout(dir_check, 3000)).
 -define(RECHECK_INTERVAL, ?get_param(recheck_interval, 60000)).
 %% Node names are truncated to this many characters in dump names
 -define(MAX_NODE_FILE_NAME, 64).
@@ -63,21 +65,19 @@ get_dir() ->
 %% along with the problems.
 -spec check_dir_on_nodes([node()], string()) -> [{node(), term()}].
 check_dir_on_nodes(Nodes, Dir) ->
-    {_Good, Bad} =
-        misc:multi_call(Nodes, ?MODULE, {check_dir, Dir}, ?CHECK_TIMEOUT,
-                        fun (ok) -> true;
-                            ({error, Reason}) -> {false, {dir, Reason}};
-                            (_) -> false
-                        end),
-    lists:map(
-      fun ({_N, {dir, _}} = Problem) ->
-              Problem;
+    Results = erpc:multicall(Nodes, ?MODULE, check_dir, [Dir],
+                             ?CHECK_TIMEOUT),
+    lists:filtermap(
+      fun ({_N, {ok, ok}}) ->
+              false;
+          ({N, {ok, {error, Reason}}}) ->
+              {true, {N, {dir, Reason}}};
           %% Says nothing about the directory, e.g. the node is down
           ({N, Error}) ->
               ?log_warning("Failed to check erlang crash dump directory ~p "
                            "on ~p: ~p", [Dir, N, Error]),
-              {N, unknown}
-      end, Bad).
+              {true, {N, unknown}}
+      end, lists:zip(Nodes, Results)).
 
 %% Returns the configured directory and the problems with applying it on
 %% this node.
@@ -97,11 +97,10 @@ init([]) ->
     ets:new(?MODULE, [named_table, protected, set]),
     chronicle_compat_events:notify_if_key_changes([crash_dump_dir], apply_dir),
     self() ! apply_dir,
-    {ok, #{timer => undefined}}.
+    %% lingering: {Dir, Port} of the last check of Dir, if it timed out and
+    %% hasn't exited yet
+    {ok, #{timer => undefined, lingering => undefined}}.
 
-%% called remotely by check_dir_on_nodes/2
-handle_call({check_dir, Dir}, _From, State) ->
-    {reply, check_dir(Dir), State};
 handle_call(Request, _From, State) ->
     ?log_warning("Unexpected call: ~p", [Request]),
     {reply, unhandled, State}.
@@ -110,48 +109,118 @@ handle_cast(Msg, State) ->
     ?log_warning("Unexpected cast: ~p", [Msg]),
     {noreply, State}.
 
-handle_info(apply_dir, #{timer := TRef} = State) ->
+handle_info(apply_dir, #{timer := TRef, lingering := Lingering} = State) ->
     %% Cancel before flushing, so the timer can't fire in between
     TRef =:= undefined orelse erlang:cancel_timer(TRef),
     misc:flush(apply_dir),
-    apply_dir(),
+    NewLingering = apply_dir(Lingering),
     %% Catches the directory going away or becoming usable
     NewTRef = erlang:send_after(?RECHECK_INTERVAL, self(), apply_dir),
-    {noreply, State#{timer => NewTRef}};
+    {noreply, State#{timer => NewTRef, lingering => NewLingering}};
+handle_info({Port, {exit_status, _}}, #{lingering := {_Dir, Port}} = State) ->
+    {noreply, State#{lingering => undefined}};
+%% From a check that timed out
+handle_info({Port, _}, State) when is_port(Port) ->
+    {noreply, State};
 handle_info(Info, State) ->
     ?log_warning("Unexpected message: ~p", [Info]),
     {noreply, State}.
 
 %% Internal functions
+
+%% Called remotely by check_dir_on_nodes/2
 check_dir(Dir) ->
-    case file:read_file_info(Dir) of
-        {ok, #file_info{type = directory}} ->
-            check_writable(Dir);
-        {ok, #file_info{}} ->
-            {error, not_a_directory};
-        {error, enoent} ->
-            {error, does_not_exist};
-        {error, Reason} ->
-            {error, Reason}
+    case check_dir_returning_port(Dir) of
+        {timeout, Port} ->
+            close_port(Port),
+            {error, timeout};
+        Res ->
+            Res
     end.
 
-%% The access field doesn't reflect the search bit or ACLs, so the only
-%% reliable check is to actually create a file.
-%% The directory may be writable by others, so the probe name is random and the
-%% file is created exclusively, so that a planted symlink isn't followed.
-%% The probe name is as long as the longest dump name, so that the check fails
-%% if the dump paths would be too long for the filesystem.
-check_writable(Dir) ->
-    Probe = filename:join(Dir, probe_name(node_uuid())),
-    case file:open(Probe, [write, exclusive, raw]) of
-        {ok, F} ->
-            _ = file:close(F),
-            _ = file:delete(Probe),
-            ok;
-        {error, enametoolong} ->
-            {error, path_too_long};
-        {error, _} ->
-            {error, not_writable}
+%% File calls on a hung filesystem may never return. A stuck call can't be
+%% aborted and holds one of the VM's dirty IO schedulers until it returns, so
+%% the check runs in a separate OS process, which is stopped on timeout.
+%% The probe file name is random, since the directory may be writable by
+%% others, and is as long as the longest dump name, so that the check fails if
+%% the dump paths would be too long for the filesystem.
+%% Returns the port of the check if it timed out, which the caller must close
+%% or keep.
+check_dir_returning_port(Dir) ->
+    %% Binaries are passed to the program as they are, so the directory is
+    %% UTF-8 encoded in latin1 filename mode too
+    Args = [unicode:characters_to_binary(Dir), probe_name(node_uuid())],
+    case run_dir_check(dir_check_path(), Args, ?DIR_TIMEOUT) of
+        {timeout, _Port} = Res ->
+            ?log_warning("Checking erlang crash dump directory ~p timed out",
+                         [Dir]),
+            Res;
+        Res ->
+            Res
+    end.
+
+dir_check_path() ->
+    path_config:get_path(bin, case misc:is_windows() of
+                                  true -> "crash_dump_dir_check.exe";
+                                  false -> "crash_dump_dir_check"
+                              end).
+
+run_dir_check(Exe, Args, Timeout) ->
+    try open_port({spawn_executable, Exe},
+                  [{args, Args}, binary, exit_status, use_stdio, hide]) of
+        Port ->
+            %% Writing to the program as it exits may fail the port with
+            %% epipe, which mustn't kill the caller. Unlinked, the port isn't
+            %% closed if the caller dies, but the program exits by itself.
+            unlink(Port),
+            TRef = erlang:start_timer(Timeout, self(), dir_check),
+            Res = wait_dir_check(Port, TRef, <<>>),
+            erlang:cancel_timer(TRef),
+            misc:flush({timeout, TRef, dir_check}),
+            Res
+    catch error:Reason ->
+            {error, {dir_check_failed, Reason}}
+    end.
+
+wait_dir_check(Port, TRef, Output) ->
+    receive
+        {Port, {data, Data}} ->
+            wait_dir_check(Port, TRef, <<Output/binary, Data/binary>>);
+        {Port, {exit_status, 0}} ->
+            case string:trim(Output) of
+                <<"ok">> ->
+                    ok;
+                %% One of a few words or an errno name
+                Reason ->
+                    {error, binary_to_atom(Reason)}
+            end;
+        {Port, {exit_status, Status}} ->
+            {error, {dir_check_failed, Status}};
+        {timeout, TRef, dir_check} ->
+            %% The program exits once it reads anything from stdin, which
+            %% aborts a stuck file call too, if the filesystem allows it
+            try port_command(Port, <<"exit\n">>)
+            catch error:badarg ->
+                    %% The program has just exited
+                    ok
+            end,
+            {timeout, Port}
+    end.
+
+close_port(Port) ->
+    try port_close(Port)
+    catch error:badarg ->
+            %% The program has exited
+            ok
+    end,
+    flush_port(Port).
+
+flush_port(Port) ->
+    receive
+        {Port, _} ->
+            flush_port(Port)
+    after 0 ->
+            ok
     end.
 
 probe_name(UUID) ->
@@ -172,44 +241,65 @@ max_dump_name_length(UUID) ->
                                   max(length(UUID), ?UUID_LENGTH),
                                   MaxSuffix]]).
 
-effective_dir(undefined) ->
-    {undefined, []};
-effective_dir(Dir) ->
-    case check_dir(Dir) of
+%% A check that timed out exits only once its stuck file call is aborted, which
+%% some filesystems (e.g. SMB, CIFS, FUSE) may do much later or never. Its port
+%% is kept until then, and the directory isn't checked again, so that such
+%% checks don't pile up. Only the last checked directory matters, since others
+%% aren't rechecked.
+effective_dir(Dir, {Dir, Port} = Lingering) ->
+    case erlang:port_info(Port, id) of
+        undefined ->
+            %% The program has exited and its exit status is yet to be
+            %% handled, or the port has failed and the status won't come
+            effective_dir(Dir, undefined);
+        _ ->
+            {undefined, [{dir, timeout}], Lingering}
+    end;
+effective_dir(Dir, {_OtherDir, Port}) ->
+    close_port(Port),
+    effective_dir(Dir, undefined);
+effective_dir(undefined, undefined) ->
+    {undefined, [], undefined};
+effective_dir(Dir, undefined) ->
+    case check_dir_returning_port(Dir) of
         ok ->
-            {Dir, []};
+            {Dir, [], undefined};
+        {timeout, Port} ->
+            {undefined, [{dir, timeout}], {Dir, Port}};
         {error, Reason} ->
-            {undefined, [{dir, Reason}]}
+            {undefined, [{dir, Reason}], undefined}
     end.
 
-apply_dir() ->
+apply_dir(Lingering) ->
     case ns_config:search_node_with_default(uuid, undefined) of
         undefined ->
             %% During node rename node() is nonode@nohost for a moment, so the
             %% node keys aren't found. Crashing would restart us in a loop
             %% until ns_server_sup gives up. The next recheck applies the
             %% location.
-            ok;
+            Lingering;
         UUID ->
-            apply_dir(binary_to_list(UUID))
+            apply_dir(binary_to_list(UUID), Lingering)
     end.
 
-apply_dir(UUID) ->
+apply_dir(UUID, Lingering) ->
     Dir = get_dir(),
-    Problems =
+    {Problems, NewLingering} =
         %% Without ERL_CRASH_DUMP_BASE we don't know the default dump names
         case os:getenv("ERL_CRASH_DUMP_BASE") of
             false ->
-                [unmanaged];
+                {[unmanaged], Lingering};
             Base ->
-                {Effective, DirProblems} = effective_dir(Dir),
-                DirProblems ++
+                {Effective, DirProblems, NewLingering0} =
+                    effective_dir(Dir, Lingering),
+                {DirProblems ++
                     [{vm, Suffix, Error} ||
                         {Node, Suffix} <- vms(),
                         {error, Error} <-
                             [set_dump_path(
                                Node, dump_path(Effective, Base, slot(),
-                                               node(), UUID, Suffix))]]
+                                               node(), UUID, Suffix))]],
+                 NewLingering0}
         end,
     Status = {Dir, Problems},
     case ets:lookup(?MODULE, status) of
@@ -220,7 +310,8 @@ apply_dir(UUID) ->
                 ?log_warning("Problems with erlang crash dump directory ~p: ~p",
                              [Dir, Problems]),
             ets:insert(?MODULE, {status, Status})
-    end.
+    end,
+    NewLingering.
 
 vms() ->
     [{ns_server:get_babysitter_node(), "babysitter"},
@@ -382,6 +473,47 @@ check_dir_test() ->
         file:change_mode(Dir, 8#700),
         file:del_dir_r(Dir),
         fake_ns_config:teardown()
+    end.
+
+run_dir_check_timeout_test() ->
+    %% Like the real program, exits once its stdin is closed
+    case os:find_executable("cat") of
+        false ->
+            ok;
+        Cat ->
+            {timeout, Port} = run_dir_check(Cat, [], 100),
+            close_port(Port),
+            receive
+                Msg ->
+                    ?assertEqual(no_message, Msg)
+            after 0 ->
+                    ok
+            end
+    end.
+
+%% sh exits once it reads from stdin, like the real program, and sleep stands
+%% for one stuck in a file call
+dir_check_exit_test() ->
+    case {os:find_executable("sh"), os:find_executable("sleep")} of
+        {Sh, Sleep} when Sh =/= false, Sleep =/= false ->
+            {timeout, Exits} = run_dir_check(Sh, ["-c", "read x"], 100),
+            ?assertEqual(exited, receive
+                                     {Exits, {exit_status, _}} -> exited
+                                 after 5000 -> lingers
+                                 end),
+            {timeout, Stuck} = run_dir_check(Sleep, ["30"], 100),
+            {os_pid, OsPid} = erlang:port_info(Stuck, os_pid),
+            try
+                ?assertEqual(lingers, receive
+                                          {Stuck, {exit_status, _}} -> exited
+                                      after 500 -> lingers
+                                      end)
+            after
+                os:cmd("kill " ++ integer_to_list(OsPid)),
+                close_port(Stuck)
+            end;
+        _ ->
+            ok
     end.
 
 test_dir() ->
