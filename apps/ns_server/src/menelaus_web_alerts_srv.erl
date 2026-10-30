@@ -711,9 +711,7 @@ check(crash_dump_location, Opaque, _History, _Stats) ->
           ({vm, VM, Error}) ->
               Msg = fmt_to_bin(errors(crash_dump_vm_path_failed),
                                [VM, node(), Error]),
-              global_alert({crash_dump_location, {vm, VM}}, Msg);
-          (_) ->
-              ok
+              global_alert({crash_dump_location, {vm, VM}}, Msg)
       end, Problems),
     Opaque;
 
@@ -2157,8 +2155,7 @@ crash_dump_location_test__() ->
     meck:expect(crash_dump_mgr, get_local_problems,
                 fun () ->
                         {"/dumps/\x{444}", [{dir, not_writable},
-                                             {vm, "ns_couchdb", nodedown},
-                                             unmanaged]}
+                                             {vm, "ns_couchdb", nodedown}]}
                 end),
     {ok, Pid} = ?MODULE:start_link(),
     try

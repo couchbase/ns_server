@@ -34,6 +34,12 @@ start(_, _) ->
 
     setup_static_config(),
 
+    %% As early as possible, so that dumps of crashes during the start (e.g.
+    %% while waiting for the master password) go to the custom directory.
+    %% Must be done before ns_server is started, so that it inherits the env.
+    [self() ! {warn, Fmt, Args} ||
+        {Fmt, Args} <- crash_dump_mgr:setup_babysitter_env()],
+
     init_master_password(),
 
     init_logging(),
