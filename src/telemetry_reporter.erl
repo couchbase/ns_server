@@ -122,10 +122,14 @@ handle_info(report, State) ->
     %% Ignore unnecessary report message, when either reporting is disabled, or
     %% a report is already in progress
     {noreply, State};
-handle_info({report_done, Result}, #state{push_waiter = Waiter} = State) ->
-    %% Clear the external payloads now they've been sent to the portal which
-    %% should retain the information
-    ets:delete_all_objects(?TABLE),
+handle_info({report_done, Result, Sent},
+            #state{push_waiter = Waiter} = State) ->
+    %% Match the version too, so a payload updated during the report is kept
+    lists:foreach(
+      fun ({Key, Version}) ->
+              ets:match_delete(?TABLE, {Key, '_', Version})
+      end,
+      Sent),
     case Waiter of
         undefined -> ok;
         _ -> gen_server:reply(Waiter, Result)
@@ -168,7 +172,7 @@ ingest_external_payload(#{product_name := ProductName, instance_id := Instance},
     IsUpdate = ets:member(?TABLE, Key),
     case IsUpdate orelse ets:info(?TABLE, size) < MaxExternalNodes of
         true ->
-            ets:insert(?TABLE, {Key, Payload}),
+            ets:insert(?TABLE, {Key, Payload, erlang:unique_integer()}),
             ok;
         false ->
             {error, too_many_payloads}
@@ -223,6 +227,7 @@ send_report(Config) ->
     Parent = self(),
     spawn_link(
       fun () ->
+              Payloads = ets:tab2list(?TABLE),
               %% A crash here would take down the reporter, which sends a new
               %% report on restart, so it could keep crashing
               Result =
@@ -230,7 +235,7 @@ send_report(Config) ->
                       Endpoint = get_setting(reporting_endpoint, Config),
                       URL = binary_to_list(Endpoint),
                       Port = get_setting(reporting_port, Config),
-                      Report = create_report(),
+                      Report = create_report(Payloads),
                       Timeout = timer:seconds(
                                   get_setting(reporting_timeout_seconds,
                                               Config)),
@@ -248,7 +253,8 @@ send_report(Config) ->
                                  {failure, _} -> failure
                              end,
               update_metric(MetricResult),
-              Parent ! {report_done, Result}
+              Sent = [{Key, Version} || {Key, _, Version} <- Payloads],
+              Parent ! {report_done, Result, Sent}
       end).
 
 post(URL, Port, Body, Timeout) ->
@@ -312,16 +318,16 @@ build_services(Node) ->
     lists:map(fun ns_cluster_membership:json_service_name/1,
               ns_cluster_membership:node_active_services(Node)).
 
-build_external_nodes() ->
-    ets:foldl(
-      fun ({{Product, _Instance}, PayloadEncoded}, Acc) ->
+build_external_nodes(ExternalPayloads) ->
+    lists:foldl(
+      fun ({{Product, _Instance}, PayloadEncoded, _Version}, Acc) ->
               PayloadDecoded = json:decode(PayloadEncoded),
               maps:update_with(Product, [PayloadDecoded | _],
                                [PayloadDecoded], Acc)
 
-      end, #{}, ?TABLE).
+      end, #{}, ExternalPayloads).
 
-create_report() ->
+create_report(ExternalPayloads) ->
     Config = ns_config:get(),
     Nodes = ns_node_disco:nodes_wanted(),
     NodesData =
@@ -371,7 +377,7 @@ create_report() ->
     CollectedAt = list_to_binary(misc:timestamp_iso8601(Now, utc)),
     Product = build_product(),
     ClusterUuid = menelaus_web:get_uuid_formatted(),
-    ExternalNodes = build_external_nodes(),
+    ExternalNodes = build_external_nodes(ExternalPayloads),
     BasePayload = #{collectedAt => CollectedAt,
                     product => Product,
                     clusterUuid => ClusterUuid,
@@ -415,18 +421,16 @@ create_report_test_() ->
              fake_chronicle_kv:setup(),
              PidMap = mock_helpers:setup_mocks([ns_doctor_sup]),
              meck:expect(ns_node_disco, nodes_wanted, 0, [node()]),
-             ets:new(?TABLE, [named_table, set]),
              PidMap
      end,
      fun (PidMap) ->
-             ets:delete(?TABLE),
              mock_helpers:teardown(PidMap),
              fake_chronicle_kv:teardown(),
              fake_ns_config:teardown(),
              meck:unload()
      end,
      fun () ->
-             Report = create_report(),
+             Report = create_report([]),
              %% Convert back to maps for validation
              ReportMap = json:decode(list_to_binary(Report)),
              ?assertListsEqual(report_keys(), maps:keys(ReportMap)),
@@ -459,7 +463,8 @@ push_report_test_() ->
       {"Enabled", fun push_report_enabled_t/0},
       {"Rejected", fun push_report_rejected_t/0},
       {"Bad JSON", fun push_report_bad_json_t/0},
-      {"Crash", fun push_report_crash_t/0}]}.
+      {"Crash", fun push_report_crash_t/0},
+      {"Payloads", fun scheduled_report_payloads_t/0}]}.
 
 push_report_disabled_t() ->
     ?assertEqual({error, disabled}, push_report(#{})),
@@ -467,13 +472,7 @@ push_report_disabled_t() ->
 
 push_report_enabled_t() ->
     Parent = self(),
-    meck:expect(menelaus_rest, json_request_hilevel,
-                fun (post, _, _, _) ->
-                        Parent ! {post_report, self()},
-
-                        receive {respond, Result} -> Result
-                        after ?LONG_TIMEOUT -> error(timeout) end
-                end),
+    expect_post(),
     Settings = (build_settings())#{reporting_enabled => true},
 
     %% Attempt a push async so that we can attempt another one at the same time
@@ -484,7 +483,7 @@ push_report_enabled_t() ->
       end),
     %% Wait for report process to exit. It only exists once the first push has
     %% been accepted
-    ReportPid = receive {post_report, Pid} -> Pid
+    ReportPid = receive {post_report, Pid, _} -> Pid
                 after ?LONG_TIMEOUT -> error(timeout) end,
 
     %% Attempting to push while another push is in progress fails
@@ -518,5 +517,62 @@ push_report_crash_t() ->
 
     ?assertEqual({failure, <<"Internal error, see logs for details">>},
                  push_report(Settings)).
+
+scheduled_report_payloads_t() ->
+    ok = ingest_test_payload("a", 1),
+    ok = ingest_test_payload("b", 1),
+    {ReportPid, Body} = start_scheduled_report(),
+
+    %% Payloads ingested during the report must survive it
+    ok = ingest_test_payload("b", 2),
+    ok = ingest_test_payload("c", 1),
+    finish_report(ReportPid, ok),
+
+    Report = json:decode(iolist_to_binary(Body)),
+    #{<<"externalNodes">> := #{<<"product">> := Reported}} = Report,
+    ?assertListsEqual([#{<<"id">> => <<"a">>, <<"v">> => 1},
+                       #{<<"id">> => <<"b">>, <<"v">> => 1}], Reported),
+    ?assertEqual([{<<"b">>, 2}, {<<"c">>, 1}], unsent_payloads()).
+
+%% Hold each post until the test sends the response
+expect_post() ->
+    Parent = self(),
+    meck:expect(menelaus_rest, json_request_hilevel,
+                fun (post, {_, _, _, _, _, Body}, _, _) ->
+                        Parent ! {post_report, self(), Body},
+
+                        receive {respond, Result} -> Result
+                        after ?LONG_TIMEOUT -> error(timeout) end
+                end).
+
+%% Return the report process and body once the report is posted
+start_scheduled_report() ->
+    expect_post(),
+    %% Enabling reporting starts a report straight away
+    fake_ns_config:update_snapshot([{?CONFIG_KEY,
+                                     #{reporting_enabled => true}}]),
+    leader_registry:send(?MODULE, config_change),
+    receive {post_report, Pid, Body} -> {Pid, Body}
+    after ?LONG_TIMEOUT -> error(timeout) end.
+
+finish_report(ReportPid, Response) ->
+    ReportPid ! {respond, Response},
+    %% The reporter forgets the report once it has handled its result
+    true = misc:poll_for_condition(
+             fun () ->
+                     State = sys:get_state(
+                               leader_registry:whereis_name(?MODULE)),
+                     State#state.report_pid =:= undefined
+             end, ?LONG_TIMEOUT, 10).
+
+ingest_test_payload(Instance, V) ->
+    Payload = #{id => list_to_binary(Instance), v => V},
+    ingest(#{product_name => "product", instance_id => Instance},
+           iolist_to_binary(json:encode(Payload))).
+
+unsent_payloads() ->
+    lists:sort([{Id, V} || {_, Encoded, _} <- ets:tab2list(?TABLE),
+                           #{<<"id">> := Id, <<"v">> := V}
+                               <- [json:decode(Encoded)]]).
 
 -endif.
