@@ -24,6 +24,7 @@
          get_dir/0,
          check_dir_on_nodes/2,
          get_local_problems/0,
+         get_effective_dir/0,
          node_name_changed/0]).
 
 %% RPC from ns_server node
@@ -103,6 +104,19 @@ get_local_problems() ->
             {undefined, []}
     catch error:badarg ->
             {undefined, []}
+    end.
+
+%% Returns the directory this node writes crash dumps to, or undefined if it
+%% isn't known yet.
+-spec get_effective_dir() -> string() | undefined.
+get_effective_dir() ->
+    try ets:lookup(?MODULE, effective_dir) of
+        [{effective_dir, Dir}] ->
+            Dir;
+        [] ->
+            undefined
+    catch error:badarg ->
+            undefined
     end.
 
 %% Dump names contain the node name, so paths must be updated
@@ -299,21 +313,21 @@ max_dump_name_length(UUID) ->
 %% is kept until then, and the directory isn't checked again, so that such
 %% checks don't pile up. Only the last checked directory matters, since others
 %% aren't rechecked.
-effective_dir(Dir, {Dir, Port} = Lingering) ->
+usable_dir(Dir, {Dir, Port} = Lingering) ->
     case erlang:port_info(Port, id) of
         undefined ->
             %% The program has exited and its exit status is yet to be
             %% handled, or the port has failed and the status won't come
-            effective_dir(Dir, undefined);
+            usable_dir(Dir, undefined);
         _ ->
             {undefined, [{dir, timeout}], Lingering}
     end;
-effective_dir(Dir, {_OtherDir, Port}) ->
+usable_dir(Dir, {_OtherDir, Port}) ->
     close_port(Port),
-    effective_dir(Dir, undefined);
-effective_dir(undefined, undefined) ->
+    usable_dir(Dir, undefined);
+usable_dir(undefined, undefined) ->
     {undefined, [], undefined};
-effective_dir(Dir, undefined) ->
+usable_dir(Dir, undefined) ->
     case check_dir_returning_port(Dir) of
         ok ->
             {Dir, [], undefined};
@@ -338,7 +352,7 @@ apply_dir(State) ->
 apply_dir(UUID, #{lingering := Lingering} = State) ->
     Dir = get_dir(),
     Base = os:getenv("ERL_CRASH_DUMP_BASE"),
-    {Effective, DirProblems, NewLingering} = effective_dir(Dir, Lingering),
+    {Effective, DirProblems, NewLingering} = usable_dir(Dir, Lingering),
     VMProblems =
         [{vm, Suffix, Error} ||
             {Node, Suffix} <- vms(),
@@ -346,6 +360,7 @@ apply_dir(UUID, #{lingering := Lingering} = State) ->
                 [set_dump_path(Node, dump_path(Effective, Base, slot(),
                                                node(), UUID, Suffix))]],
     NewState = save_location(location(Effective, node(), UUID), State),
+    ets:insert(?MODULE, {effective_dir, effective_dir(Effective, Base)}),
     Problems = DirProblems ++ VMProblems,
     Status = {Dir, Problems},
     case ets:lookup(?MODULE, status) of
@@ -358,6 +373,13 @@ apply_dir(UUID, #{lingering := Lingering} = State) ->
             ets:insert(?MODULE, {status, Status})
     end,
     NewState#{lingering => NewLingering}.
+
+%% The default dump names are relative to the VMs' working directory, which
+%% they inherit from the babysitter
+effective_dir(undefined, Base) ->
+    from_native_name(filename:dirname(filename:absname(Base)));
+effective_dir(Dir, _Base) ->
+    Dir.
 
 %% couchbase-server.sh (or the babysitter when started by the windows service)
 %% reads it, so that the VMs write dumps to the directory
@@ -490,6 +512,21 @@ native_name(Name, utf8) ->
     Name;
 native_name(Name, latin1) ->
     binary_to_list(unicode:characters_to_binary(Name)).
+
+%% The reverse of native_name/1, for file names the VM returns
+from_native_name(Name) ->
+    from_native_name(Name, file:native_name_encoding()).
+
+from_native_name(Name, utf8) ->
+    Name;
+from_native_name(Name, latin1) ->
+    case unicode:characters_to_list(list_to_binary(Name)) of
+        Str when is_list(Str) ->
+            Str;
+        %% Not UTF-8
+        _ ->
+            Name
+    end.
 
 %% couchbase-server.sh does this on unix. The windows service starts the
 %% babysitter directly, so it is done here, and the env for the next start is
@@ -697,6 +734,12 @@ location_test() ->
     ?assertEqual(<<"ns_1@__1.u\n/d\nmps_"/utf8, 1092/utf8>>,
                  location("/d\nmps_" ++ [1092], 'ns_1@::1', "u")).
 
+effective_dir_test() ->
+    {ok, Cwd} = file:get_cwd(),
+    ?assertEqual("/d", effective_dir("/d", "erl_crash.dump.1")),
+    ?assertEqual(Cwd, effective_dir(undefined, "erl_crash.dump.1")),
+    ?assertEqual("/b", effective_dir(undefined, "/b/erl_crash.dump.1")).
+
 dump_path_test() ->
     ?assertEqual("erl_crash.dump.1.2.ns_server",
                  dump_path(undefined, "erl_crash.dump.1.2", "3", 'ns_1@h', "u",
@@ -788,7 +831,9 @@ run_erlsrv_with_script() ->
 native_name_test() ->
     ?assertEqual("/dumps/\x{444}", native_name("/dumps/\x{444}", utf8)),
     ?assertEqual("/dumps/\xd1\x84", native_name("/dumps/\x{444}", latin1)),
-    ?assertEqual("/dumps", native_name("/dumps", latin1)).
+    ?assertEqual("/dumps", native_name("/dumps", latin1)),
+    ?assertEqual("/dumps/\x{444}", from_native_name("/dumps/\xd1\x84", latin1)),
+    ?assertEqual("/dumps/\xff", from_native_name("/dumps/\xff", latin1)).
 
 child_dump_path_test() ->
     ?assertEqual("/dumps/erl_crash.dump.1.2.ns_1@h.ns_server",

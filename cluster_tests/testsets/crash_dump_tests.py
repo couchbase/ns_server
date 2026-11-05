@@ -37,6 +37,7 @@ class CrashDumpTests(testlib.BaseTestSet):
 
     def default_test(self):
         testlib.assert_eq(get_dir(self.cluster), None)
+        self.wait_for_effective_dirs(default_dirs(self.cluster))
 
     def bad_values_test(self):
         testlib.post_fail(self.cluster, ENDPOINT, 400,
@@ -51,12 +52,15 @@ class CrashDumpTests(testlib.BaseTestSet):
         testlib.assert_eq(get_dir(self.cluster), self.dir)
         self.wait_for_dumps_in_dir(True)
         self.wait_for_saved_location(True)
+        self.wait_for_effective_dirs(
+            {n.hostname(): self.dir for n in self.cluster.connected_nodes})
 
         r = set_dir(self.cluster, '')
         testlib.assert_eq(r, [])
         testlib.assert_eq(get_dir(self.cluster), None)
         self.wait_for_dumps_in_dir(False)
         self.wait_for_saved_location(False)
+        self.wait_for_effective_dirs(default_dirs(self.cluster))
 
     def missing_dir_test(self):
         set_dir(self.cluster, self.dir)
@@ -97,6 +101,7 @@ class CrashDumpTests(testlib.BaseTestSet):
             lambda: alerted_nodes() == len(self.cluster.connected_nodes),
             sleep_time=1, attempts=30,
             msg='wait for crash dump directory alerts')
+        self.wait_for_effective_dirs(default_dirs(self.cluster))
 
     def wait_for_dumps_in_dir(self, expected):
         # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
@@ -112,6 +117,14 @@ class CrashDumpTests(testlib.BaseTestSet):
                 lambda: testlib.diag_eval(node, code).text == expected_text,
                 sleep_time=0.5, attempts=20,
                 msg=f'wait for crash dump paths on {node}')
+
+    def wait_for_effective_dirs(self, expected):
+        for node in self.cluster.connected_nodes:
+            testlib.poll_for_condition(
+                lambda: testlib.get_succ(node, '/nodes/self').json().get(KEY)
+                == expected[node.hostname()],
+                sleep_time=0.5, attempts=20,
+                msg=f'wait for effective crash dump directory on {node}')
 
     def wait_for_saved_location(self, expected):
         expected_text = f'<<"{self.dir}">>' if expected else 'none'
@@ -129,6 +142,14 @@ def saved_location(node):
             '{ok, B} -> [_, Dir] = string:split(B, "\\n"), Dir; '
             '{error, enoent} -> none end.')
     return testlib.diag_eval(node, code).text
+
+
+# Default dump names are relative to the working directory of the VMs
+def default_dirs(cluster):
+    code = '{ok, Dir} = file:get_cwd(), list_to_binary(Dir).'
+    return {n.hostname(): re.fullmatch('<<"(.*)">>',
+                                       testlib.diag_eval(n, code).text)[1]
+            for n in cluster.connected_nodes}
 
 
 def reset_alerts(cluster):

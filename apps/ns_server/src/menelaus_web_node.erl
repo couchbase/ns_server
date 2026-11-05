@@ -270,9 +270,19 @@ build_full_node_info(Req, Node, IncludeOtpCookie) ->
                     ns_storage_conf:nodes_storage_info(
                       [Node], Config, Snapshot)]}},
               {storage, R}] ++ KV ++
-        build_memory_quota_info(Config),
+        build_memory_quota_info(Config) ++
+        build_crash_dump_dir(Node),
     {lists:filter(fun (X) -> X =/= undefined end,
                   Fields)}.
+
+%% Only known locally, so it's shown only in the info of this node
+build_crash_dump_dir(Node) when Node =:= node() ->
+    case crash_dump_mgr:get_effective_dir() of
+        undefined -> [];
+        Dir -> [{crashDumpDir, unicode:characters_to_binary(Dir)}]
+    end;
+build_crash_dump_dir(_Node) ->
+    [].
 
 build_memory_quota_info(Config) ->
     lists:map(
