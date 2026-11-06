@@ -11,7 +11,10 @@ import re
 import shutil
 import tempfile
 
+import requests
+
 import testlib
+from testlib.test_tag_decorator import tag, Tag
 
 ENDPOINT = '/internalSettings'
 KEY = 'crashDumpDir'
@@ -103,6 +106,57 @@ class CrashDumpTests(testlib.BaseTestSet):
             msg='wait for crash dump directory alerts')
         self.wait_for_effective_dirs(default_dirs(self.cluster))
 
+    @tag(Tag.LowUrgency)
+    def crash_dump_test(self):
+        set_dir(self.cluster, self.dir)
+        self.wait_for_dumps_in_dir(True)
+        node = self.cluster.connected_nodes[0]
+        info = testlib.get_succ(node, '/nodes/self').json()
+        # Unsafe characters are replaced and the name is truncated
+        node_name = re.sub('[^A-Za-z0-9._@-]', '_', info['otpNode'])[:64]
+        expected = re.compile(
+            f'erl_crash\\.dump\\.[0-9]+\\.{re.escape(node_name)}\\.'
+            f'{re.escape(info["nodeUUID"])}\\.ns_couchdb')
+        old_pid = couchdb_os_pid(node)
+
+        slogan = 'crash_dump_tests'
+        testlib.diag_eval(node, 'rpc:cast(ns_node_disco:couchdb_node(), '
+                          f'erlang, halt, ["{slogan}"]), ok.')
+
+        # The dump ends with =end once it's fully written
+        def written_dumps():
+            dumps = []
+            for name in os.listdir(self.dir):
+                # Skips the short-lived probe files of the directory checks
+                if not name.startswith('erl_crash.dump'):
+                    continue
+                with open(os.path.join(self.dir, name), 'rb') as f:
+                    if f.read().rstrip().endswith(b'=end'):
+                        dumps.append(name)
+            return dumps
+
+        testlib.poll_for_condition(
+            lambda: written_dumps() != [], sleep_time=0.5, attempts=60,
+            msg='wait for crash dump to be written')
+        dumps = written_dumps()
+        testlib.assert_eq(len(dumps), 1)
+        assert expected.fullmatch(dumps[0]), \
+            f'unexpected crash dump name: {dumps[0]}'
+        with open(os.path.join(self.dir, dumps[0]), 'rb') as f:
+            testlib.assert_in(f'Slogan: {slogan}'.encode(), f.read())
+
+        # ns_server restarts its services when ns_couchdb goes down, so REST
+        # is unavailable for a while
+        self.cluster.wait_nodes_up()
+        # The restarted VM must write dumps to the directory too
+        testlib.poll_for_condition(
+            lambda: couchdb_os_pid(node) not in [old_pid, None],
+            sleep_time=0.5, attempts=60, msg='wait for ns_couchdb restart')
+        self.wait_for_dumps_in_dir(True)
+        self.cluster.wait_for_nodes_to_be_healthy()
+        set_dir(self.cluster, '')
+        self.wait_for_dumps_in_dir(False)
+
     def wait_for_dumps_in_dir(self, expected):
         # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
         # crash dumps to self.dir
@@ -150,6 +204,17 @@ def default_dirs(cluster):
     return {n.hostname(): re.fullmatch('<<"(.*)">>',
                                        testlib.diag_eval(n, code).text)[1]
             for n in cluster.connected_nodes}
+
+
+# None if ns_couchdb or ns_server is down
+def couchdb_os_pid(node):
+    code = ('case rpc:call(ns_node_disco:couchdb_node(), os, getpid, []) of '
+            'Pid when is_list(Pid) -> list_to_binary(Pid); _ -> none end.')
+    try:
+        text = testlib.diag_eval(node, code).text
+    except requests.exceptions.ConnectionError:
+        return None
+    return None if text == 'none' else text
 
 
 def reset_alerts(cluster):
