@@ -193,7 +193,8 @@ class CrashDumpTests(testlib.BaseTestSet):
 def saved_location(node):
     code = ('case file:read_file(filename:join(path_config:component_path('
             'data, "config"), "crash_dump_location")) of '
-            '{ok, B} -> [_, Dir] = string:split(B, "\\n"), Dir; '
+            '{ok, B} -> [_, Path] = string:split(B, "\\n"), '
+            'filename:dirname(Path); '
             '{error, enoent} -> none end.')
     return testlib.diag_eval(node, code).text
 

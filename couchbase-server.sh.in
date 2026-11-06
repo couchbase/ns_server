@@ -216,11 +216,11 @@ _rotate_crash_dump_slot () {
 # that could block the start on a hung mount.
 _apply_saved_crash_dump_location () {
     local file="$CB_DATA_DIR/config/crash_dump_location"
-    local tag dir
+    local after_slot before_slot
     if [ -f "$file" ]; then
-        { read -r tag; dir="$(cat)"; } < "$file"
-        if [ -n "$tag" ] && [ -n "$dir" ]; then
-            ERL_CRASH_DUMP="${dir%/}/erl_crash.dump.$ERL_CRASH_DUMP_SLOT.$tag.babysitter"
+        { read -r after_slot; before_slot="$(cat)"; } < "$file"
+        if [ -n "$after_slot" ] && [ -n "$before_slot" ]; then
+            ERL_CRASH_DUMP="$before_slot$ERL_CRASH_DUMP_SLOT$after_slot"
         fi
     fi
 }

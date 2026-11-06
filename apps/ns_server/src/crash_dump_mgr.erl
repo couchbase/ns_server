@@ -397,11 +397,14 @@ location_file() ->
     filename:join(path_config:component_path(data, "config"),
                   "crash_dump_location").
 
-%% The directory goes last, so that it may contain any characters
+%% The babysitter's dump path without the slot, which is rotated on every
+%% start. The part before the slot goes last, so that it may contain any
+%% characters.
 location(undefined, _Node, _UUID) ->
     undefined;
 location(Dir, Node, UUID) ->
-    unicode:characters_to_binary([node_file_name(Node), ".", UUID, "\n", Dir]).
+    {BeforeSlot, AfterSlot} = dump_path_parts(Dir, Node, UUID, "babysitter"),
+    unicode:characters_to_binary([AfterSlot, "\n", BeforeSlot]).
 
 save_location(Location, State) ->
     NewState =
@@ -465,8 +468,12 @@ dump_path(undefined, Base, _Slot, _Node, _UUID, Suffix) ->
 %% that is rotated on every start, so old dumps get overwritten and don't need
 %% to be deleted.
 dump_path(Dir, _Base, Slot, Node, UUID, Suffix) ->
-    filename:join(Dir, lists:join(".", ["erl_crash.dump", Slot,
-                                        node_file_name(Node), UUID, Suffix])).
+    {BeforeSlot, AfterSlot} = dump_path_parts(Dir, Node, UUID, Suffix),
+    BeforeSlot ++ Slot ++ AfterSlot.
+
+dump_path_parts(Dir, Node, UUID, Suffix) ->
+    {filename:join(Dir, "erl_crash.dump") ++ ".",
+     lists:append(["." ++ P || P <- [node_file_name(Node), UUID, Suffix]])}.
 
 %% Set by couchbase-server.sh, or by the babysitter when it's started by the
 %% windows service or without ERL_CRASH_DUMP_BASE, i.e. not for cluster_run
@@ -700,11 +707,8 @@ wait_erlsrv(Port, Output) ->
 
 saved_dump_path(Location, Slot) ->
     case string:split(Location, "\n") of
-        [Tag, Dir] when Tag =/= <<>>, Dir =/= <<>> ->
-            filename:join(unicode:characters_to_list(Dir),
-                          lists:join(".", ["erl_crash.dump", Slot,
-                                           binary_to_list(Tag),
-                                           "babysitter"]));
+        [AfterSlot, BeforeSlot] when AfterSlot =/= <<>>, BeforeSlot =/= <<>> ->
+            unicode:characters_to_list([BeforeSlot, Slot, AfterSlot]);
         _ ->
             undefined
     end.
@@ -740,7 +744,8 @@ child_dump_path(ParentPath, Base, Parent, Child) ->
 
 location_test() ->
     ?assertEqual(undefined, location(undefined, 'ns_1@h', "u")),
-    ?assertEqual(<<"ns_1@__1.u\n/d\nmps_"/utf8, 1092/utf8>>,
+    ?assertEqual(<<".ns_1@__1.u.babysitter\n/d\nmps_"/utf8, 1092/utf8,
+                   "/erl_crash.dump.">>,
                  location("/d\nmps_" ++ [1092], 'ns_1@::1', "u")).
 
 effective_dir_test() ->
