@@ -356,9 +356,9 @@ apply_dir(UUID, #{lingering := Lingering} = State) ->
     VMProblems =
         [{vm, Suffix, Error} ||
             {Node, Suffix} <- vms(),
-            {error, Error} <-
-                [set_dump_path(Node, dump_path(Effective, Base, slot(),
-                                               node(), UUID, Suffix))]],
+            Path <- [dump_path(Effective, Base, slot(), node(), UUID,
+                               Suffix)],
+            {error, Error} <- [vm_result(Suffix, set_dump_path(Node, Path))]],
     NewState = save_location(location(Effective, node(), UUID), State),
     ets:insert(?MODULE, {effective_dir, effective_dir(Effective, Base)}),
     Problems = DirProblems ++ VMProblems,
@@ -373,6 +373,15 @@ apply_dir(UUID, #{lingering := Lingering} = State) ->
             ets:insert(?MODULE, {status, Status})
     end,
     NewState#{lingering => NewLingering}.
+
+%% ns_couchdb is down only while ns_server restarts it, and once started it gets
+%% the path from ns_server. A stale one is fixed by the next recheck.
+vm_result("ns_couchdb", {error, {badrpc, nodedown}}) ->
+    ?log_info("Didn't set erlang crash dump path on ns_couchdb, since it is "
+              "down. It gets the path when started."),
+    ok;
+vm_result(_Suffix, Res) ->
+    Res.
 
 %% The default dump names are relative to the VMs' working directory, which
 %% they inherit from the babysitter
