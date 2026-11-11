@@ -1454,11 +1454,12 @@ mark_warmed(Bucket, DataIngress) ->
 get_mark_warmed_timeout() ->
     ?MARK_WARMED_TIMEOUT.
 
--spec bucket_statuses() -> [atom()].
+-spec bucket_statuses() -> [{ns_bucket:name(), status() | no_status}].
 bucket_statuses() ->
     bucket_statuses(?STATUSES_TIMEOUT).
 
--spec bucket_statuses(pos_integer() | integer) -> [atom()].
+-spec bucket_statuses(pos_integer() | infinity) ->
+          [{ns_bucket:name(), status() | no_status}].
 bucket_statuses(Timeout) ->
     RVs = misc:parallel_map(
         fun (Bucket) ->
