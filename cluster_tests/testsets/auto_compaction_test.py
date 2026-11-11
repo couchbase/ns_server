@@ -31,7 +31,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
                         storage_backend=["couchstore"],
                         auto_compaction_defined=[None, "true", "false"],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -42,7 +41,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
                         storage_backend=["couchstore", "magma"],
                         auto_compaction_defined=["true"],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -53,7 +51,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
             "storage_backend": ["couchstore"],
             "auto_compaction_defined": ["true"],
             "conflict_resolution_type": ["seqno"],
-            "bucket_placer": [False],
             "allowed_time_period": [False],
             "just_validate": [True, False],
             "is_creation": [True, False]
@@ -69,7 +66,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
             "storage_backend": ["couchstore"],
             "auto_compaction_defined": ["true"],
             "conflict_resolution_type": ["seqno"],
-            "bucket_placer": [False],
             "allowed_time_period": [False],
             "just_validate": [True, False],
             "is_creation": [True, False]
@@ -85,7 +81,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
                         storage_backend=["couchstore", "magma"],
                         auto_compaction_defined=["true"],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -96,7 +91,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
                         storage_backend=["couchstore"],
                         auto_compaction_defined=["true"],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[True],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -107,7 +101,6 @@ class AutoCompactionTestSet(BucketTestSetBase):
                         storage_backend=["magma"],
                         auto_compaction_defined=["true"],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])

@@ -410,14 +410,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
         self.limits['storageQuotaPercentage']['min'] = 1
         self.limits['storageQuotaPercentage']['max'] = 85
 
-        # Width
-        # ----------------------------------------------------------------------
-        self.limits['width']['min'] = 1
-
-        # Weight
-        # ----------------------------------------------------------------------
-        self.limits['weight']['min'] = 0
-
         # Num VBuckets
         # ----------------------------------------------------------------------
         self.limits['numVBuckets']['min'] = 16
@@ -519,9 +511,9 @@ class BucketTestSetBase(testlib.BaseTestSet):
     """
 
     def init_test_params(self, param, bucket_type, storage_backend,
-                         auto_compaction_defined, bucket_placer,
-                         allowed_time_period, conflict_resolution_type,
-                         just_validate, is_creation, rank):
+                         auto_compaction_defined, allowed_time_period,
+                         conflict_resolution_type, just_validate, is_creation,
+                         rank):
         self.test_params = collections.defaultdict(list)
 
         # Bucket Name
@@ -670,21 +662,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
         if self.is_enterprise and storage_backend == "magma":
             self.add_limits('storageQuotaPercentage')
 
-        # Width
-        # ------------------------------------------------------------------
-
-        if not bucket_placer:
-            self.test_params['width'] = [None]
-        if self.is_serverless and is_creation and bucket_placer:
-            self.add_limits('width')
-
-        # Weight
-        # ------------------------------------------------------------------
-        if not bucket_placer:
-            self.test_params['weight'] = [None]
-        if self.is_serverless and is_creation and bucket_placer:
-            self.add_limits('weight')
-
         # Num VBuckets
         # ------------------------------------------------------------------
 
@@ -756,8 +733,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
             'storageBackend',
             'parallelDBAndViewCompaction',
             'autoCompactionDefined',
-            'width',
-            'weight',
             'allowedTimePeriod[fromHour]',
             'allowedTimePeriod[fromMinute]',
             'allowedTimePeriod[toHour]',
@@ -774,9 +749,9 @@ class BucketTestSetBase(testlib.BaseTestSet):
                     self.test_params[key].append(None)
 
     def init_bad_params(self, bucket_type, storage_backend,
-                        auto_compaction_defined, bucket_placer,
-                        allowed_time_period, conflict_resolution_type,
-                        just_validate, is_creation, rank):
+                        auto_compaction_defined, allowed_time_period,
+                        conflict_resolution_type, just_validate, is_creation,
+                        rank):
         self.bad_params = collections.defaultdict(list)
 
         # Bucket Name
@@ -812,7 +787,7 @@ class BucketTestSetBase(testlib.BaseTestSet):
 
         # Ram Quota
         # ----------------------------------------------------------------------
-        if bucket_placer or self.is_serverless:
+        if self.is_serverless:
             # Serverless ram quota validation is a bit more complicated so for
             # now we don't comprehensively test this
             self.bad_params['ramQuota'] = [self.limits['ramQuota']['min'] - 1]
@@ -910,14 +885,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
         # Storage Quota Percentage
         # ----------------------------------------------------------------------
         self.add_limits_bad('storageQuotaPercentage')
-
-        # Width
-        # ----------------------------------------------------------------------
-        self.add_limits_bad('width')
-
-        # Weight
-        # ----------------------------------------------------------------------
-        self.add_limits_bad('weight')
 
         # Num VBuckets
         # ----------------------------------------------------------------------
@@ -1041,8 +1008,7 @@ class BucketTestSetBase(testlib.BaseTestSet):
 
         return {}
 
-    def ram_quota_error(self, test_data, original_data, is_creation,
-                        just_validate):
+    def ram_quota_error(self, test_data, original_data, is_creation):
         field1 = "ramQuota"
         field2 = "ramQuotaMB"
         if field1 in test_data:
@@ -1059,16 +1025,8 @@ class BucketTestSetBase(testlib.BaseTestSet):
             return {field1: "The RAM quota number must be specified and must be "
                             "a non-negative integer."}
         elif quota > self.memsize:
-            if "width" in test_data:
-                if just_validate:
-                    return {}
-                else:
-                    return {"_top_level_error":
-                                '{"_":"Need more space in availability zones '
-                                '[<<\"Group 1\">>]."}'}
-            else:
-                return {field1: "RAM quota specified is too large to be "
-                                "provisioned into this cluster."}
+            return {field1: "RAM quota specified is too large to be "
+                            "provisioned into this cluster."}
         elif quota < 100:
             if storage_backend == "magma":
                 return {field1: "Ram quota for magma must be at least 100 MiB"}
@@ -1295,42 +1253,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
                             "Storage Quota Percentage must be between 1 and "
                             "85, inclusive"}
         return {}
-
-    def width_weight_error(self, test_data, original_data):
-        field1 = "width"
-        field2 = "weight"
-        errors = {}
-        if field1 in test_data:
-            width = test_data[field1]
-            min_width = self.limits['width']['min']
-            if original_data is not None and field1 not in original_data:
-                errors.update({field1: "width cannot be updated since it was "
-                                       "not specified during the bucket "
-                                       "creation"})
-                return errors
-            elif not isinstance(width, int):
-                errors.update({field1: ""})
-            elif width < min_width:
-                errors.update({field1: "width must be 1 or more"})
-            if field2 not in test_data:
-                errors.update({field2: "weight must be specified"})
-
-        if field2 in test_data:
-            weight = test_data[field2]
-            min_weight = self.limits['weight']['min']
-
-            if original_data is not None and field2 not in original_data:
-                errors.update({field2: "weight cannot be updated since it was "
-                                       "not specified during the bucket "
-                                       "creation"})
-                return errors
-            elif not isinstance(weight, int):
-                errors.update({field2: ""})
-            elif weight < min_weight:
-                errors.update({field2: "weight must be 0 or more"})
-            if field1 not in test_data:
-                errors.update({field1: "width must be specified"})
-        return errors
 
     def num_vbuckets_error(self, test_data, is_creation):
         field = "numVBuckets"
@@ -1605,7 +1527,7 @@ class BucketTestSetBase(testlib.BaseTestSet):
                 errors.update(self.conflict_resolution_type_error(test_data,
                                                                   is_creation))
                 errors.update(self.ram_quota_error(test_data, original_data,
-                                                   is_creation, just_validate))
+                                                   is_creation))
                 errors.update(self.eviction_policy_error(test_data))
                 replica_number = test_data.get('replicaNumber', None)
                 if replica_number is None and original_data is not None and \
@@ -1623,7 +1545,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
                 errors.update(self.magma_max_shards_error(test_data, is_creation))
                 errors.update(self.drift_threshold_errors(test_data))
                 errors.update(self.storage_quota_percentage_error(test_data))
-                errors.update(self.width_weight_error(test_data, original_data))
                 errors.update(self.num_vbuckets_error(test_data, is_creation))
 
             auto_compaction = self.auto_compaction_defined_error(test_data,
@@ -1839,8 +1760,6 @@ class BucketTestSetBase(testlib.BaseTestSet):
                          autoCompactionDefined.
                      - conflict_resolution_type: List of values for
                          conflictResolutionType to test.
-                     - bucket_placer: Sublist of [False, True] defining whether
-                         to test with/without bucket placer parameters or both.
                      - allowed_time_period: Sublist of [False, True] defining
                          whether to test with/without allowedTimePeriod
                          parameters or both.
@@ -1871,7 +1790,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         rank=[0],
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True])
@@ -1883,7 +1801,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         rank=[0, 10, 1000],
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[False],
                         is_creation=[False])
@@ -1896,7 +1813,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True])
@@ -1909,7 +1825,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False, True],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1921,7 +1836,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True])
@@ -1934,7 +1848,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1947,7 +1860,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         rank=[0],
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1960,7 +1872,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1972,7 +1883,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1984,7 +1894,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -1996,7 +1905,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno", "lww", "custom"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -2008,7 +1916,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -2019,7 +1926,6 @@ class BasicBucketTestSet(BucketTestSetBase):
             "storage_backend": ["couchstore"],
             "auto_compaction_defined": [None],
             "conflict_resolution_type": ["seqno", "lww"],
-            "bucket_placer": [False],
             "rank": [0],
             "allowed_time_period": [False],
             "just_validate": [True, False],
@@ -2034,7 +1940,6 @@ class BasicBucketTestSet(BucketTestSetBase):
             "storage_backend": ["couchstore", "magma"],
             "auto_compaction_defined": [None],
             "conflict_resolution_type": ["seqno"],
-            "bucket_placer": [False],
             "rank": [0],
             "allowed_time_period": [False],
             "just_validate": [True, False],
@@ -2079,7 +1984,6 @@ class BasicBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -2096,22 +2000,6 @@ class ServerlessBucketTestSet(BucketTestSetBase):
                                            num_vbuckets=16)
 
     @tag(Tag.LowUrgency)
-    def bucket_placer_test(self):
-        main_params = {
-            "bucket_type": ["couchbase"],
-            "storage_backend": ["couchstore"],
-            "auto_compaction_defined": [None],
-            "conflict_resolution_type": ["seqno"],
-            "rank": [0],
-            "bucket_placer": [False, True],
-            "allowed_time_period": [False],
-            "just_validate": [True, False],
-            "is_creation": [True, False]
-        }
-        self.test_param("width", **main_params)
-        self.test_param("weight", **main_params)
-
-    @tag(Tag.LowUrgency)
     def magma_max_shards_test(self):
         self.test_param("magmaMaxShards",
                         bucket_type=["couchbase"],
@@ -2119,7 +2007,6 @@ class ServerlessBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -2131,7 +2018,6 @@ class ServerlessBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         rank=[0],
                         conflict_resolution_type=["seqno"],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])
@@ -2155,7 +2041,6 @@ class MultiNodeBucketTestSet(BucketTestSetBase):
     #                     storage_backend=["couchstore"],
     #                     auto_compaction_defined=[None],
     #                     conflict_resolution_type=["seqno"],
-    #                     bucket_placer=[False],
     #                     allowed_time_period=[False],
     #                     just_validate=[True, False],
     #                     is_creation=[True, False])
@@ -2169,7 +2054,6 @@ class MultiNodeBucketTestSet(BucketTestSetBase):
                         auto_compaction_defined=[None],
                         conflict_resolution_type=["seqno"],
                         rank=[0],
-                        bucket_placer=[False],
                         allowed_time_period=[False],
                         just_validate=[True, False],
                         is_creation=[True, False])

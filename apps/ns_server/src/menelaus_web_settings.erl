@@ -601,10 +601,6 @@ is_allowed_on_cluster([pbkdf2_sha512_iterations]) ->
     cluster_compat_mode:is_cluster_76();
 is_allowed_on_cluster([ssl_security_level]) ->
     cluster_compat_mode:is_cluster_85();
-is_allowed_on_cluster([{serverless, bucket_weight_limit}]) ->
-    bucket_placer:is_enabled();
-is_allowed_on_cluster([{serverless, tenant_limit}]) ->
-    bucket_placer:is_enabled();
 is_allowed_on_cluster([{serverless, storage_limit, _}]) ->
     config_profile:get_bool(enable_storage_limits);
 is_allowed_on_cluster([{serverless, throttle_limit, _}]) ->
@@ -905,10 +901,7 @@ conf(failover) ->
     [{{failover, preserve_durable_mutations}, preserveDurableMutations,
       true, fun get_bool/1}];
 conf(serverless) ->
-    [{{serverless, bucket_weight_limit}, bucketWeightLimit, 10000,
-      get_number(1, 100000)},
-     {{serverless, tenant_limit}, tenantLimit, 25, get_number(1, 10000)},
-     {{serverless, max_concurrent_sample_loads}, maxConcurrentSampleLoads, 1,
+    [{{serverless, max_concurrent_sample_loads}, maxConcurrentSampleLoads, 1,
       get_number(1, 10000)}] ++
         [{Key, Param, Default, get_number(Min, Max)} ||
             {Param, Key, Default, Min, Max} <- get_storage_limit_attributes()]

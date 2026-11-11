@@ -1325,23 +1325,6 @@ parse_rebalance_params(Params) ->
     DeltaRecoveryBuckets =
         parse_list_param("deltaRecoveryBuckets", Params, all),
 
-    DefragmentZones =
-        case parse_list_param("defragmentZones", Params, undefined) of
-            undefined ->
-                [];
-            DefragmentZonesS ->
-                bucket_placer:is_enabled() orelse
-                    throw("Option defragmentZones requires bucket placer to be "
-                          "enabled"),
-
-                DefragmentZonesB = [list_to_binary(Z) || Z <- DefragmentZonesS],
-                ZoneNames = [proplists:get_value(name, G) ||
-                                G <- ns_cluster_membership:server_groups()],
-                DefragmentZonesB -- ZoneNames =:= [] orelse
-                    throw("Nonexistent groups in defragmentZones list"),
-                DefragmentZonesB
-        end,
-
     Services = case proplists:get_value("services", Params) of
                    undefined ->
                        all;
@@ -1389,7 +1372,6 @@ parse_rebalance_params(Params) ->
         #{known_nodes => [list_to_existing_atom(N) || N <- KnownNodesS],
           eject_nodes => [list_to_existing_atom(N) || N <- EjectedNodesS],
           delta_recovery_buckets => DeltaRecoveryBuckets,
-          defragment_zones => DefragmentZones,
           services => Services,
           desired_services_nodes => ServiceNodesMap,
           plan_uuid => PlanUUID}.

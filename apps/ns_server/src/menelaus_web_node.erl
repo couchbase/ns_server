@@ -400,29 +400,14 @@ do_build_nodes_info_fun(#ctx{ns_config = Config,
     BucketsAll = ns_bucket:get_buckets(Snapshot),
     NetAFamily = cb_dist:address_family(),
 
-    BucketPlacerInfoBuilder =
-        case WithBucket of
-            true ->
-                fun (_) -> [] end;
-            false ->
-                bucket_placer:get_node_status_fun(Snapshot)
-        end,
-
-    LimitsAndBucketPlacerInfoBuilder =
+    LimitsInfoBuilder =
         fun (WantENode) ->
-                BucketPlacerJson = BucketPlacerInfoBuilder(WantENode),
-                CapacityLimits =
-                    [build_throttle_capacity_json(Config, WantENode) ||
-                        config_profile:get_bool(enable_throttle_limits)],
-                {PlacerLimits} =
-                    proplists:get_value(limits, BucketPlacerJson, {[]}),
-                case proplists:get_value(throttleCapacity, CapacityLimits) of
-                    undefined ->
-                        BucketPlacerJson;
-                    _ ->
-                        lists:keystore(limits, 1, BucketPlacerJson,
-                                       {limits, {PlacerLimits ++
-                                                     CapacityLimits}})
+                case config_profile:get_bool(enable_throttle_limits) of
+                    true ->
+                        [{limits,
+                          {[build_throttle_capacity_json(Config, WantENode)]}}];
+                    false ->
+                        []
                 end
         end,
 
@@ -476,7 +461,7 @@ do_build_nodes_info_fun(#ctx{ns_config = Config,
                                                 Snapshot)
                  end,
                  build_failover_status(Snapshot, WantENode),
-                 LimitsAndBucketPlacerInfoBuilder(WantENode)] ++
+                 LimitsInfoBuilder(WantENode)] ++
                  build_encryption_at_rest_info(Bucket, Snapshot, InfoNode) ++
                    PerNodeStorageBackendBuilder(WantENode, Bucket) ++
                    PerNodeEvictionPolicyBuilder(WantENode, Bucket),

@@ -438,14 +438,6 @@ build_throttle_limits(BucketConfig) ->
     build_limits(BucketConfig, enable_throttle_limits,
                  fun menelaus_web_settings:get_throttle_limit_attributes/0).
 
-build_bucket_placer_params(BucketConfig) ->
-    case ns_bucket:get_width(BucketConfig) of
-        undefined ->
-            [];
-        Width ->
-            [{width, Width}, {weight, ns_bucket:get_weight(BucketConfig)}]
-    end.
-
 build_replica_index(BucketConfig) ->
     [{replicaIndex, proplists:get_value(replica_index, BucketConfig, true)} ||
         ns_bucket:can_have_views(BucketConfig)].
@@ -659,7 +651,6 @@ build_ns_server_bucket_info(BucketConfig) ->
       [build_auto_compaction_info(BucketConfig),
        build_purge_interval_info(BucketConfig),
        build_replica_index(BucketConfig),
-       build_bucket_placer_params(BucketConfig),
        build_storage_limits(BucketConfig),
        build_throttle_limits(BucketConfig),
        build_bucket_rank(BucketConfig),
@@ -1023,8 +1014,7 @@ is_storage_mode_migration(_IsNewBucket, BucketConfig, Params) ->
     end.
 
 format_error_response(Errors, JSONSummaries) ->
-    {[{errors, {Errors}} |
-      [{summaries, {JSONSummaries}} || JSONSummaries =/= undefined]]}.
+    {[{errors, {Errors}}, {summaries, {JSONSummaries}}]}.
 
 handle_bucket_update(_PoolId, BucketId, Req) ->
     try
@@ -1154,8 +1144,6 @@ update_via_orchestrator(Req, BucketId, StorageMode, BucketType, UpdatedProps,
                                                        5000)
             end,
             reply(Req, 200);
-        {error, {need_more_space, Zones}} ->
-            reply_text(Req, need_more_space_error(Zones), 400);
         {error, cc_versioning_already_enabled} ->
             reply_text(Req, "Cross cluster versioning already enabled", 409);
         {error, {storage_mode_migration, janitor_not_run}} when CanRetry ->
@@ -1218,16 +1206,10 @@ maybe_cleanup_old_buckets() ->
             ns_storage_conf:delete_unused_buckets_db_files()
     end.
 
-need_more_space_error(Zones) ->
-    iolist_to_binary(
-      io_lib:format("Need more space in availability zones ~p.", [Zones])).
-
 bucket_create_reply({error, {already_exists, _}}) ->
     {400, [{name, "Bucket with given name already exists"}]};
 bucket_create_reply({error, {still_exists, _}}) ->
     {500, [{'_', "Bucket with given name still exists"}]};
-bucket_create_reply({error, {need_more_space, Zones}}) ->
-    {400, [{'_', need_more_space_error(Zones)}]};
 bucket_create_reply({error, {incorrect_parameters, Error}}) ->
     {400, [{'_', Error}]};
 bucket_create_reply({error, {kek_not_found, _}}) ->
@@ -1835,18 +1817,6 @@ validate_bucket_type(CurrentBucket, false, Props) ->
     end.
 
 process_ram_and_storage(Ctx, CurrentBucket, ParsedProps) ->
-    PropsToCheck = case CurrentBucket of
-                       undefined ->
-                           ParsedProps;
-                       _ ->
-                           CurrentBucket
-                   end,
-    process_ram_and_storage(Ctx, CurrentBucket, ParsedProps,
-                            proplists:is_defined(width, PropsToCheck)).
-
-process_ram_and_storage(_Ctx, _CurrentBucket, _ParsedProps, true) ->
-    {[], undefined};
-process_ram_and_storage(Ctx, CurrentBucket, ParsedProps, false) ->
     ClusterStorageTotals = Ctx#bv_ctx.cluster_storage_totals,
 
     Props = case proplists:is_defined(ram_quota, ParsedProps) of
@@ -2182,17 +2152,6 @@ validate_common_params(#bv_ctx{bucket_name = BucketName,
      validate_bucket_name(IsNew, BucketConfig, BucketName, AllBuckets),
      parse_validate_ram_quota(Params, BucketConfig)].
 
-validate_bucket_placer_params(Params, IsNew, BucketConfig) ->
-    case bucket_placer:is_enabled() of
-        true ->
-            [parse_validate_bucket_placer_param(width, weight, 1,
-                                                Params, IsNew, BucketConfig),
-             parse_validate_bucket_placer_param(weight, width, 0,
-                                                Params, IsNew, BucketConfig)];
-        false ->
-            []
-    end.
-
 validate_bucket_type_specific_params(CommonParams, Params,
                                      #bv_ctx{new = IsNew,
                                              bucket_name = Name,
@@ -2303,7 +2262,6 @@ validate_membase_bucket_params(CommonParams, Params, Name,
     validate_bucket_purge_interval(Params, BucketConfig, IsNew) ++
         get_conflict_resolution_type_and_thresholds(
           Params, HistRetSecs, BucketConfig, IsNew) ++
-        validate_bucket_placer_params(Params, IsNew, BucketConfig) ++
         BucketParams.
 
 parse_validate_hlc_max_future_threshold(Params, _IsNew, false = _Is79) ->
@@ -4092,46 +4050,6 @@ do_parse_validate_ram_quota(Value, _BucketConfig) ->
             {ok, ram_quota, X * ?MIB}
     end.
 
-parse_validate_bucket_placer_param(What, Other, LowerLimit, Params, IsNew,
-                                   BucketConfig) ->
-    Err = ?cut(iolist_to_binary(io_lib:format(_, _))),
-
-    case proplists:get_value(atom_to_list(What), Params) of
-        undefined ->
-            case {IsNew, proplists:get_value(atom_to_list(Other), Params)} of
-                {true, Val} when Val =/= undefined ->
-                    {error, What, Err("~p must be specified", [What])};
-                {false, _} ->
-                    case proplists:get_value(What, BucketConfig) of
-                        undefined ->
-                            ignore;
-                        V ->
-                            {ok, What, V}
-                    end;
-                _ ->
-                    ignore
-            end;
-        Value ->
-            case IsNew orelse
-                proplists:get_value(What, BucketConfig) =/= undefined of
-                false ->
-                    {error, What, Err("~p cannot be updated since it was not "
-                                      "specified during the bucket creation",
-                                      [What])};
-                true ->
-                    case menelaus_util:parse_validate_number(Value, LowerLimit,
-                                                             undefined) of
-                        invalid ->
-                            {error, What, Err("~p must be integer", [What])};
-                        too_small ->
-                            {error, What, Err("~p must be ~p or more",
-                                              [What, LowerLimit])};
-                        {ok, X} ->
-                            {ok, What, X}
-                    end
-            end
-    end.
-
 parse_validate_conflict_resolution_type("seqno") ->
     {ok, conflict_resolution_type, seqno};
 parse_validate_conflict_resolution_type("lww") ->
@@ -5770,6 +5688,10 @@ validate_dura_min_level_before_server_list_populated_test() ->
     meck:new(ns_cluster_membership, [passthrough]),
     meck:expect(ns_cluster_membership, nodes_wanted,
                 fun () -> [] end),
+    %% ns_bucket:get_expected_servers/1 falls back to these while the
+    %% bucket's server list is empty
+    meck:expect(ns_cluster_membership, service_active_nodes,
+                fun (kv) -> [node1] end),
     meck:new(ns_config, [passthrough]),
     meck:expect(ns_config,
                 read_key_fast, fun(_, Default) -> Default end),
@@ -5779,7 +5701,6 @@ validate_dura_min_level_before_server_list_populated_test() ->
                 fun (_, D) -> D end),
     %% BucketConfig before the server list has been populated
     BucketConfig = [{servers, []},
-                    {desired_servers, [node1]},
                     {num_replicas, 1}],
     Ctx = #bv_ctx{
              bucket_config=BucketConfig,
@@ -5809,7 +5730,6 @@ validate_dura_min_level_change_when_only_one_kv_node_active_test() ->
     meck:expect(ns_config, search_node_with_default,
                 fun (_, D) -> D end),
     BucketConfig = [{servers, [node1]},
-                    {desired_servers, [node1]},
                     {num_replicas, 1},
                     {durability_min_level, majority}],
     Ctx = #bv_ctx{

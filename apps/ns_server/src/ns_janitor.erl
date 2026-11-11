@@ -610,14 +610,8 @@ ephemeral_bucket_fixup_needed(BucketConfig) ->
                       end,  Map)
     end.
 
-do_check_server_list(_Bucket, BucketConfig, [], ActiveKVNodes) ->
-    DesiredServers = case ns_bucket:get_desired_servers(BucketConfig) of
-                         undefined ->
-                             ActiveKVNodes;
-                         Servers ->
-                             Servers
-                     end,
-    {update_servers, DesiredServers};
+do_check_server_list(_Bucket, _BucketConfig, [], ActiveKVNodes) ->
+    {update_servers, ActiveKVNodes};
 do_check_server_list(Bucket, BucketConfig, Servers, ActiveKVNodes) when
       is_list(Servers) ->
     case ephemeral_bucket_fixup_needed(BucketConfig) of

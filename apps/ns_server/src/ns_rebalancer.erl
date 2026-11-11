@@ -225,7 +225,7 @@ check_rebalance_condition(Check, Error) ->
     check_test_condition(Error) =:= ok orelse throw({error, Error}),
     Check() orelse throw({error, Error}).
 
-validate_delta_recovery(KVKeep, DesiredServers,
+validate_delta_recovery(KVKeep,
                         #{delta_nodes := DeltaNodes,
                           delta_recovery_buckets := DeltaRecoveryBucketNames,
                           services := Services}) ->
@@ -238,7 +238,7 @@ validate_delta_recovery(KVKeep, DesiredServers,
                   BucketConfigs = ns_bucket:get_buckets(),
                   case build_delta_recovery_buckets(
                          KVKeep, KVDeltaNodes, BucketConfigs,
-                         DeltaRecoveryBucketNames, DesiredServers) of
+                         DeltaRecoveryBucketNames) of
                       {ok, _DeltaRecoveryBucketTuples} ->
                           true;
                       {error, not_possible} ->
@@ -246,52 +246,30 @@ validate_delta_recovery(KVKeep, DesiredServers,
                   end
           end, delta_recovery_not_possible).
 
-calculate_desired_servers(#{keep_nodes := KeepNodes,
-                            delta_nodes := DeltaNodes} = Params) ->
-    %% defragment_zones can be missing in map if called from pre-7.6 nodes
-    case bucket_placer:rebalance(
-           KeepNodes,
-           bucket_failover_vbuckets(_, DeltaNodes),
-           maps:get(defragment_zones, Params, undefined)) of
-        {ok, Res} ->
-            Res;
-        {error, Zones} ->
-            throw({error, {need_more_space, Zones}})
-    end.
-
 start_link_rebalance(Params) ->
     proc_lib:start_link(erlang, apply, [fun init_rebalance/1, [Params]]).
 
 init_rebalance(#{keep_nodes := KeepNodes,
                  eject_nodes := EjectNodes,
                  failed_nodes := FailedNodes,
-                 delta_nodes := DeltaNodes,
-                 services := Services} = Params) ->
-    DesiredServers =
-        try
-            KVKeep = ns_cluster_membership:service_nodes(KeepNodes, kv),
-            check_rebalance_condition(fun () -> KVKeep =/= [] end,
-                                      no_kv_nodes_left),
-            DS = case should_rebalance_service(kv, Services) of
-                     false ->
-                         undefined;
-                     true ->
-                         calculate_desired_servers(Params)
-                 end,
-            validate_delta_recovery(KVKeep, DS, Params),
-            DS
-        catch
-            throw:{error, Error} ->
-                proc_lib:init_ack({error, Error}),
-                exit(normal)
-        end,
+                 delta_nodes := DeltaNodes} = Params) ->
+    try
+        KVKeep = ns_cluster_membership:service_nodes(KeepNodes, kv),
+        check_rebalance_condition(fun () -> KVKeep =/= [] end,
+                                  no_kv_nodes_left),
+        validate_delta_recovery(KVKeep, Params)
+    catch
+        throw:{error, Error} ->
+            proc_lib:init_ack({error, Error}),
+            exit(normal)
+    end,
 
     proc_lib:init_ack({ok, self()}),
 
     master_activity_events:note_rebalance_start(
       self(), KeepNodes, EjectNodes, FailedNodes, DeltaNodes),
 
-    rebalance(Params, DesiredServers).
+    rebalance(Params).
 
 should_rebalance_service(_, all) ->
     true;
@@ -506,14 +484,14 @@ do_maybe_delay_eject_nodes_inner(Timestamps, EjectNodes, EjectedServices) ->
             ok
     end.
 
-rebalance(Params, DesiredServers) ->
+rebalance(Params) ->
     ok = check_test_condition(rebalance_start),
     ok = leader_activities:run_activity(
            rebalance, majority,
-           ?cut(rebalance_body(Params, DesiredServers))),
+           ?cut(rebalance_body(Params))),
     ok = check_test_condition(rebalance_complete).
 
-rebalance_body(PotentiallyStaleParams, DesiredServers) ->
+rebalance_body(PotentiallyStaleParams) ->
     %% This is important. We need to pull the snapshot before we do anything
     %% else to ensure that we are operating on the latest configuration.
     %% There can be substantial windows in period between attempted acquisition
@@ -589,7 +567,7 @@ rebalance_body(PotentiallyStaleParams, DesiredServers) ->
 
     DeltaRecoveryBuckets =
         delta_recovery(KVKeep, DeltaNodes, BucketConfigs,
-                       DeltaRecoveryBucketNames, DesiredServers),
+                       DeltaRecoveryBucketNames),
 
     ok = chronicle_compat:set_multiple(
            ns_cluster_membership:clear_recovery_type_sets(KeepNodes) ++
@@ -610,7 +588,7 @@ rebalance_body(PotentiallyStaleParams, DesiredServers) ->
 
     not should_rebalance_service(kv, Services) orelse
         rebalance_kv(KeepNodes, EjectNodesAll, DeltaRecoveryBuckets,
-                     DesiredServers, RebalancePlan),
+                     RebalancePlan),
     master_activity_events:note_rebalance_stage_completed(kv),
     rebalance_services(Params),
 
@@ -647,16 +625,14 @@ determine_rebalance_type(Snapshot) ->
     ns_rebalance_observer:record_initial_info(RebalanceType, length(Added),
                                               Added, length(Removed), Removed).
 
-delta_recovery(_, _, _, [], _) ->
+delta_recovery(_, _, _, []) ->
     [];
-delta_recovery(KVKeep, DeltaNodes, BucketConfigs, DeltaRecoveryBucketNames,
-               DesiredServers) ->
+delta_recovery(KVKeep, DeltaNodes, BucketConfigs, DeltaRecoveryBucketNames) ->
     KVDeltaNodes = ns_cluster_membership:service_nodes(DeltaNodes, kv),
 
     DeltaRecoveryBuckets =
         case build_delta_recovery_buckets(
-               KVKeep, KVDeltaNodes, BucketConfigs, DeltaRecoveryBucketNames,
-               DesiredServers) of
+               KVKeep, KVDeltaNodes, BucketConfigs, DeltaRecoveryBucketNames) of
             {ok, DRB} ->
                 DRB;
             {error, not_possible} ->
@@ -687,9 +663,7 @@ update_kv_progress(Progress) ->
 update_kv_progress(Nodes, Progress) ->
     update_kv_progress(dict:from_list([{N, Progress} || N <- Nodes])).
 
-rebalance_kv(KeepNodes, EjectNodes, DeltaRecoveryBuckets, DesiredServers,
-             RebalancePlan) ->
-    ok = ns_bucket:multi_prop_update(desired_servers, DesiredServers),
+rebalance_kv(KeepNodes, EjectNodes, DeltaRecoveryBuckets, RebalancePlan) ->
     BucketConfigs = ns_bucket:get_buckets_by_rank(),
 
     NumBuckets = length(BucketConfigs),
@@ -735,15 +709,6 @@ rebalance_kv(KeepNodes, EjectNodes, DeltaRecoveryBuckets, DesiredServers,
                                RebalanceMethod =:= file_based)
       end, misc:enumerate(BucketConfigs, 0)),
 
-    not bucket_placer:is_enabled() orelse
-        case maybe_cleanup_old_buckets(KeepKVNodes) of
-            ok ->
-                ok;
-            E ->
-                ?log_error("Failed to delete old bucket files. Error = ~p.",
-                           [E])
-        end,
-
     update_kv_progress(LiveKVNodes, 1.0).
 
 rebalance_bucket(BucketName, BucketConfig, ProgressFun,
@@ -767,15 +732,9 @@ rebalance_memcached_bucket(BucketName, KeepKVNodes) ->
     master_activity_events:note_bucket_rebalance_ended(BucketName).
 
 calculate_servers(BucketConfig, KeepKVNodes, EjectNodes) ->
-    case ns_bucket:get_desired_servers(BucketConfig) of
-        undefined ->
-            {KeepKVNodes, ordsets:intersection(
-                            lists:sort(ns_bucket:get_servers(BucketConfig)),
-                            lists:sort(EjectNodes))};
-        DesiredServers ->
-           {DesiredServers,
-            ns_bucket:get_servers(BucketConfig) -- DesiredServers}
-    end.
+    {KeepKVNodes, ordsets:intersection(
+                    lists:sort(ns_bucket:get_servers(BucketConfig)),
+                    lists:sort(EjectNodes))}.
 
 determine_rebalance_method(RebalancePlan, Bucket, BucketConfig) ->
     case RebalancePlan =/= undefined of
@@ -1074,7 +1033,7 @@ initialized_bucket_needs_rebalance(Bucket, BucketConfig, Nodes, Servers) ->
               ns_bucket:num_replicas_changed(BucketConfig),
               num_replicas_changed, Bucket)),
        ?cut(needs_rebalance_with_reason(
-              not are_servers_balanced(BucketConfig, Servers, Nodes),
+              not are_servers_balanced(Servers, Nodes),
               servers_not_balanced, Bucket)),
        ?cut(needs_rebalance_with_reason(
               fusion_uploaders_not_set(Bucket, BucketConfig),
@@ -1096,13 +1055,8 @@ fusion_uploaders_not_set(Bucket, BucketConfig) ->
                           end, Uploaders)
         end.
 
-are_servers_balanced(BucketConfig, Servers, Nodes) ->
-    case ns_bucket:get_desired_servers(BucketConfig) of
-        undefined ->
-            lists:sort(Nodes) =:= lists:sort(Servers);
-        DesiredServers ->
-            bucket_placer:is_balanced(BucketConfig, Servers, DesiredServers)
-    end.
+are_servers_balanced(Servers, Nodes) ->
+    lists:sort(Nodes) =:= lists:sort(Servers).
 
 map_needs_rebalance(Bucket, Servers, BucketConfig) ->
     Map = proplists:get_value(map, BucketConfig),
@@ -1298,66 +1252,38 @@ get_buckets_to_delta_recover(BucketConfigs, RequestedBuckets) ->
               lists:member(Bucket, RequestedBuckets)].
 
 build_delta_recovery_buckets(_AllNodes, [] = _DeltaNodes, _AllBucketConfigs,
-                             _DeltaRecoveryBuckets, _DesiredServers) ->
+                             _DeltaRecoveryBuckets) ->
     {ok, []};
 build_delta_recovery_buckets(AllNodes, DeltaNodes, AllBucketConfigs,
-                             DeltaRecoveryBuckets, DesiredServers) ->
+                             DeltaRecoveryBuckets) ->
     Config = ns_config:get(),
     HandleBucketFun =
-        handle_one_delta_recovery_bucket(Config, AllNodes, DeltaNodes,
-                                         DesiredServers, _),
+        handle_one_delta_recovery_bucket(Config, AllNodes, DeltaNodes, _),
     RequiredBuckets =
         get_buckets_to_delta_recover(AllBucketConfigs, DeltaRecoveryBuckets),
 
     case misc:partitionmap(HandleBucketFun, RequiredBuckets) of
         {FoundBuckets, []} ->
-            {ok, [B || B <- FoundBuckets, B =/= noop]};
+            {ok, FoundBuckets};
         _ ->
             {error, not_possible}
     end.
 
 handle_one_delta_recovery_bucket(Config, AllNodes, DeltaNodes,
-                                 DesiredServersList, {Bucket, BucketConfig}) ->
-    DesiredServers =
-        case DesiredServersList of
-            undefined ->
-                undefined;
-            _ ->
-                proplists:get_value(
-                  Bucket, DesiredServersList,
-                  ns_bucket:get_desired_servers(BucketConfig))
-        end,
-
-    {Servers, DeltaServers} =
-        case DesiredServers of
-            undefined ->
-                {AllNodes, DeltaNodes};
-            _ ->
-                {DesiredServers,
-                 [N || N <- DeltaNodes, lists:member(N, DesiredServers)]}
-        end,
-
-    case DeltaServers of
-        [] ->
+                                 {Bucket, BucketConfig}) ->
+    case find_delta_recovery_map(Config, AllNodes, DeltaNodes, Bucket,
+                                 BucketConfig) of
+        false ->
             ?rebalance_debug(
-               "Will not delta recover bucket ~s because "
-               "it didn't reside on any of delta nodes", [Bucket]),
-            {left, noop};
-        _ ->
-            case find_delta_recovery_map(Config, Servers, DeltaServers, Bucket,
-                                         BucketConfig) of
-                false ->
-                    ?rebalance_debug(
-                       "Couldn't delta recover bucket ~s because "
-                       "suitable vbucket map is not found in the history",
-                       [Bucket]),
-                    {right, Bucket};
-                {ok, BucketInfo} ->
-                    ?rebalance_debug(
-                       "Found delta recovery map for bucket ~s:~n~p",
-                       [Bucket, BucketInfo]),
-                    {left, {Bucket, BucketInfo}}
-            end
+               "Couldn't delta recover bucket ~s because "
+               "suitable vbucket map is not found in the history",
+               [Bucket]),
+            {right, Bucket};
+        {ok, BucketInfo} ->
+            ?rebalance_debug(
+               "Found delta recovery map for bucket ~s:~n~p",
+               [Bucket, BucketInfo]),
+            {left, {Bucket, BucketInfo}}
     end.
 
 apply_delta_recovery_buckets([], _DeltaNodes, _CurrentBuckets) ->
@@ -2294,7 +2220,6 @@ do_prepare_bucket_fusion_rebalance(PlanUUID, Bucket, BucketUUID, BucketConfig,
                                    Validity) ->
     CurrentMap = proplists:get_value(map, BucketConfig),
 
-    %% what to do with bucket_placer?
     {TargetMap, MapOptions} =
         GenerateMapFun(CurrentMap, KeepKVNodes, Bucket, BucketConfig),
 

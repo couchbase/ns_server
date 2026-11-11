@@ -102,8 +102,6 @@ rebalance/7 with the following arguments:
 ### KV rebalance
 
 * Bucket rebalance is handled in rebalance_kv/4, which does the following:
- * Updates the desired_servers prop for each bucket, according to the list of
-   desired servers passed to rebalance/7.
  * Instructs alive kv nodes to clean up dead files (deleted buckets). We try to
    preserve data files on failover in case a node is delta-recovered. When we
    rebalance a node back in to the cluster, including in full-recovery, these
@@ -113,8 +111,6 @@ rebalance/7 with the following arguments:
    noted that memcached buckets are actually not rebalanced (because they do not
    support dcp). Instead, for them, we just update list of servers.
    Actual rebalance _only applies for couchbase buckets_.
-* If bucket placer is enabled, we instruct alive kv nodes to remove any no
-  longer used bucket files
 
 ### Rebalance other services
 
@@ -135,10 +131,9 @@ Couchbase bucket rebalance (circa 7.6.0)
 ------------------
 
 * Bucket rebalance starts with adding to-be-added kv nodes to the bucket's list
-  of servers, using the bucket's desired_servers (which was set to the same
-  desired servers list passed to rebalance/7). Because each node has code that
-  monitors these lists, to-be-added nodes will spot this change and will create
-  local bucket instances with memcached.
+  of servers. Because each node has code that monitors these lists, to-be-added
+  nodes will spot this change and will create local bucket instances with
+  memcached.
 
 * We then wait until all nodes report that the bucket is ready. This happens via
   janitor_agent:check_bucket_ready/3. Notably, we wait on a separate process,

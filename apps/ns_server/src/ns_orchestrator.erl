@@ -30,7 +30,6 @@
         {error, {already_exists, nonempty_string()}} |
         {error, {still_exists, nonempty_string()}} |
         {error, {port_conflict, integer()}} |
-        {error, {need_more_space, list()}} |
         {error, {incorrect_parameters, nonempty_string()}} |
         {error, {kek_not_found, nonempty_string()}} |
         {error, secret_not_found} |
@@ -204,7 +203,6 @@ create_bucket(BucketType, BucketName, NewConfig) ->
 -spec update_bucket(memcached|membase, undefined|couchstore|magma|ephemeral,
                     nonempty_string(), list(), [atom()]) ->
           ok | {exit, {not_found, nonempty_string()}, []} |
-          {error, {need_more_space, list()}} |
           {error, {storage_mode_migration, in_progress}} |
           {error, cc_versioning_already_enabled} |
           {error, {storage_mode_migration, janitor_not_run}} |
@@ -470,7 +468,6 @@ ensure_janitor_run(Item, Timeout) ->
 -spec start_rebalance(#{known_nodes := [node()],
                         eject_nodes := [node()],
                         delta_recovery_buckets := all | [bucket_name()],
-                        defragment_zones := [list()],
                         services := all | [atom()],
                         desired_services_nodes := map() | undefined,
                         plan_uuid := fusion_plan_uuid() | undefined,
@@ -481,7 +478,6 @@ ensure_janitor_run(Item, Timeout) ->
           {running_op, op()} |
           in_buckets_shutdown | {nodes_down, [atom()]} |
           delta_recovery_not_possible | no_kv_nodes_left |
-          {need_more_space, list()} |
           {must_rebalance_services, list()} |
           {unhosted_services, list()} |
           {total_quota_too_high, list()} |
@@ -962,15 +958,8 @@ idle({update_bucket,
 idle({update_bucket,
       BucketType, StorageMode, BucketName, UpdatedProps, Options}, From,
      _State) ->
-    Reply =
-        case bucket_placer:place_bucket(BucketName, UpdatedProps) of
-            {ok, NewUpdatedProps} ->
-                ns_bucket:update_bucket_props(
-                  BucketType, StorageMode, BucketName, NewUpdatedProps,
-                  Options);
-            {error, BadZones} ->
-                {error, {need_more_space, BadZones}}
-        end,
+    Reply = ns_bucket:update_bucket_props(BucketType, StorageMode, BucketName,
+                                          UpdatedProps, Options),
     case Reply of
         ok ->
             %% request janitor run to fix map if the replica # has
@@ -2540,11 +2529,10 @@ handle_info_in_buckets_shutdown({'EXIT', Pid, Reason}, State) ->
           ok | bucket_create_error().
 create_membase_bucket(BucketName, BucketConfig, CustomUUID) ->
     maybe
-        {ok, NewBucketConfig} ?=
-            validate_create_bucket(BucketName, BucketConfig),
+        ok ?= validate_create_bucket(BucketName),
         {ok, UUID, ActualBucketConfig} ?=
             ns_bucket:create_bucket(membase, BucketName, CustomUUID,
-                                    NewBucketConfig),
+                                    BucketConfig),
         ConfigJSON = ns_bucket:build_bucket_props_json(
                        ns_bucket:extract_bucket_props(ActualBucketConfig)),
         master_activity_events:note_bucket_creation(BucketName, membase,
@@ -2559,7 +2547,7 @@ create_membase_bucket(BucketName, BucketConfig, CustomUUID) ->
         ok
     end.
 
-validate_create_bucket(BucketName, BucketConfig) ->
+validate_create_bucket(BucketName) ->
     try
         not ns_bucket:name_conflict(BucketName) orelse
             throw({already_exists, BucketName}),
@@ -2586,28 +2574,7 @@ validate_create_bucket(BucketName, BucketConfig) ->
 
         not ns_bucket:name_conflict(BucketName, ShutdownBuckets) orelse
             throw({still_exists, BucketName}),
-
-        case ns_bucket:get_width(BucketConfig) of
-            undefined ->
-                bucket_placer:allow_regular_buckets() orelse
-                    throw({incorrect_parameters,
-                           "Cannot create regular bucket because placed buckets"
-                           " are present in the cluster"});
-            _ ->
-                bucket_placer:can_place_bucket() orelse
-                    throw({incorrect_parameters,
-                           "Cannot place bucket because regular buckets"
-                           " are present in the cluster"})
-        end,
-
-        PlacedBucketConfig =
-            case bucket_placer:place_bucket(BucketName, BucketConfig) of
-                {ok, NewConfig} ->
-                    NewConfig;
-                {error, BadZones} ->
-                    throw({need_more_space, BadZones})
-            end,
-        {ok, PlacedBucketConfig}
+        ok
     catch
         throw:Error ->
             {error, Error}

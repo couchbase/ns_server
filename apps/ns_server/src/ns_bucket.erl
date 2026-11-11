@@ -127,7 +127,6 @@
          update_maps/3,
          update_buckets_for_delta_recovery/2,
          update_bucket_overrides_for_delta_recovery/2,
-         multi_prop_update/2,
          set_bucket_config/2,
          update_servers_and_map_commits/3,
          notify_map_update/3,
@@ -196,10 +195,6 @@
          extract_bucket_props/1,
          build_bucket_props_json/1,
          build_compaction_settings_json/1,
-         get_width/1,
-         get_weight/1,
-         get_desired_servers/1,
-         update_desired_servers/2,
          update_servers/2,
          get_expected_servers/1,
          get_buckets_marked_for_shutdown/0,
@@ -2442,28 +2437,17 @@ set_servers(Bucket, Servers) ->
 update_servers(Servers, BucketConfig) ->
     lists:keystore(servers, 1, BucketConfig, {servers, Servers}).
 
-maybe_update_desired_servers(BucketConfig, ToRemoveServers) ->
-    case get_desired_servers(BucketConfig) of
-        undefined ->
-            BucketConfig;
-        DesiredServers ->
-            update_desired_servers(DesiredServers -- ToRemoveServers,
-                                   BucketConfig)
-    end.
-
 remove_servers_from_bucket(BucketConfig, ToRemoveServers) ->
     Servers = get_servers(BucketConfig),
-    C1 = update_servers(Servers -- ToRemoveServers, BucketConfig),
-    maybe_update_desired_servers(C1, ToRemoveServers).
+    update_servers(Servers -- ToRemoveServers, BucketConfig).
 
 -spec update_servers_and_map_commits(config(), [node()], vbucket_map()) ->
           config().
 update_servers_and_map_commits(OldConfig, FailedNodes, NewMap) ->
     Servers = ns_bucket:get_servers(OldConfig),
-    C1 = misc:update_proplist(OldConfig, [{servers, Servers -- FailedNodes},
-                                          {fastForwardMap, undefined},
-                                          {map, NewMap}]),
-    maybe_update_desired_servers(C1, FailedNodes).
+    misc:update_proplist(OldConfig, [{servers, Servers -- FailedNodes},
+                                     {fastForwardMap, undefined},
+                                     {map, NewMap}]).
 
 notify_map_update(Bucket, OldConfig, NewMap) ->
     master_activity_events:note_set_ff_map(
@@ -2561,12 +2545,6 @@ update_buckets_config(BucketsUpdates, Predicate,
 update_maps(Buckets, OnMap, ExtraSets) ->
     Updaters = [{B, OnMap} || B <- Buckets],
     multi_prop_update(map, Updaters, ExtraSets).
-
-multi_prop_update(_Key, []) ->
-    ok;
-multi_prop_update(Key, Values) ->
-    Updaters = [{B, fun (_, _) -> V end} || {B, V} <- Values],
-    multi_prop_update(Key, Updaters, []).
 
 multi_prop_update(Key, Updaters, ExtraSets) ->
     RV =
@@ -3264,7 +3242,7 @@ extract_bucket_props(Props) ->
                          num_threads, eviction_policy, conflict_resolution_type,
                          drift_ahead_threshold_ms, drift_behind_threshold_ms,
                          storage_mode, max_ttl, compression_mode,
-                         magma_max_shards, weight, width, desired_servers,
+                         magma_max_shards,
                          {serverless, storage_limit, kv},
                          {serverless, storage_limit, index},
                          {serverless, storage_limit, fts},
@@ -3305,8 +3283,6 @@ build_bucket_props_json(Props) ->
           ({autocompaction, CProps}, Acc) ->
               [{autocompaction,
                 {build_compaction_settings_json(CProps)}} | Acc];
-          ({desired_servers, V}, Acc) ->
-              [{desired_servers, [to_binary(El) || El <- V]} | Acc];
           ({extra_params, V}, Acc) ->
               [{extra_params, build_extra_params_json(V)} | Acc];
           ({K, V}, Acc) ->
@@ -3344,32 +3320,13 @@ build_compaction_settings_json(Settings) ->
               Acc
       end, [], Settings).
 
-get_width(Props) ->
-    proplists:get_value(width, Props).
-
-get_weight(Props) ->
-    proplists:get_value(weight, Props).
-
-get_desired_servers(Props) ->
-    proplists:get_value(desired_servers, Props).
-
-update_desired_servers(DesiredServers, BucketConfig) ->
-    lists:keystore(desired_servers, 1, BucketConfig,
-                   {desired_servers, DesiredServers}).
-
 -spec get_expected_servers(config()) -> [node()].
 %% Use this to get the list of servers that the bucket will be on after creation
 get_expected_servers(BucketConfig) ->
     case get_servers(BucketConfig) of
-        [] ->
-            case get_desired_servers(BucketConfig) of
-                %% If desired servers is undefined then this is not a serverless
-                %% cluster.
-                %% When the servers list has not yet been populated we assume
-                %% that the bucket will be placed on all nodes.
-                undefined -> ns_cluster_membership:service_active_nodes(kv);
-                Nodes -> Nodes
-            end;
+        %% When the servers list has not yet been populated we assume that the
+        %% bucket will be placed on all nodes.
+        [] -> ns_cluster_membership:service_active_nodes(kv);
         Nodes -> Nodes
     end.
 
@@ -3682,17 +3639,8 @@ get_expected_servers_test() ->
                     fun (_) -> [node1, node2] end),
         %% By default get the servers list
         ?assertEqual([node1], get_expected_servers([{servers, [node1]}])),
-        %% When servers is not yet populated, check desired servers
-        ?assertEqual([node1], get_expected_servers([{servers, []},
-                                                    {desired_servers,
-                                                     [node1]}])),
-        %% Default to all kv nodes, when desired_servers is undefined
-        ?assertEqual([node1, node2], get_expected_servers([{servers, []}])),
-        %% Current server's list takes precedent over desired_servers when
-        %% populated
-        ?assertEqual([node1], get_expected_servers([{servers, [node1]},
-                                                    {desired_servers,
-                                                     [node2]}]))
+        %% Default to all kv nodes, when servers is not yet populated
+        ?assertEqual([node1, node2], get_expected_servers([{servers, []}]))
     after
         meck:unload(ns_cluster_membership)
     end.
