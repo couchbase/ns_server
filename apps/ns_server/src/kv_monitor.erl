@@ -264,23 +264,8 @@ local_node_status(Buckets0) ->
 
 get_buckets_status(Buckets) ->
     BucketStatuses = ns_memcached:bucket_statuses(?NS_MEMCACHED_TIMEOUT),
-    {ReadyBuckets, PausedBuckets} =
-        lists:foldl(
-          fun({Bucket, Status}, {Warmed, Paused}) ->
-                  case Status of
-                      warmed ->
-                          {[Bucket | Warmed], Paused};
-                      paused ->
-                          {Warmed, [Bucket | Paused]};
-                      _ ->
-                          {Warmed, Paused}
-                  end
-          end, {[], []}, BucketStatuses),
-
-    %% Paused buckets need to be excluded for any consideration of failover as
-    %% they will either be deleted on successful pause, or go back to warmed
-    %% state upon a pause failure
-    NotReadyBuckets = Buckets -- (ReadyBuckets ++ PausedBuckets),
+    ReadyBuckets = [Bucket || {Bucket, warmed} <- BucketStatuses],
+    NotReadyBuckets = Buckets -- ReadyBuckets,
     case NotReadyBuckets =/= [] of
         true ->
             ?log_warning("The following buckets are not ready: ~p", [NotReadyBuckets]);

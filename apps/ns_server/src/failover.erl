@@ -38,8 +38,7 @@
 -record(failover_params,
         {bucket_type :: bucket_type(),
          bucket_config :: list(),
-         bucket_map :: vbucket_map() | nil(),
-         bucket_options :: map()}).
+         bucket_map :: vbucket_map() | nil()}).
 
 -record(failover_transaction_result,
         {services :: [service()],
@@ -606,8 +605,7 @@ failover_bucket_prep(memcached, _Nodes, _Bucket, BucketConfig, Map,
     #failover_params{
        bucket_type = memcached,
        bucket_config = BucketConfig,
-       bucket_map = Map,
-       bucket_options = #{}};
+       bucket_map = Map};
 failover_bucket_prep(membase, _Nodes, Bucket, BucketConfig, [],
                      _JanitorOptions) ->
     ?log_debug("Skipping failover of bucket ~p because it has no vbuckets.",
@@ -615,23 +613,9 @@ failover_bucket_prep(membase, _Nodes, Bucket, BucketConfig, [],
     #failover_params{
        bucket_type = membase,
        bucket_config = BucketConfig,
-       bucket_map = [],
-       bucket_options = #{}};
+       bucket_map = []};
 failover_bucket_prep(membase, Nodes, Bucket, BucketConfig, Map,
                      JanitorOptions) ->
-    Servers = ns_bucket:get_servers(BucketConfig) -- Nodes,
-    case ns_bucket:get_hibernation_state(BucketConfig) of
-        pausing ->
-            ok = hibernation_utils:unpause_bucket(Bucket, Servers);
-        _ ->
-            ok
-    end,
-
-    %% Bread crumb to inform the janitor that bucket has already been checked
-    %% for a failed hibernation pause status, and it doesn't require for
-    %% unpause to be re-issued during the janitor run
-    BucketOptions = #{unpause_checked_hint => true},
-
     NewMap = fix_vbucket_map(Nodes, Bucket, Map, JanitorOptions),
     true = (NewMap =/= undefined),
 
@@ -653,8 +637,7 @@ failover_bucket_prep(membase, Nodes, Bucket, BucketConfig, Map,
     #failover_params{
        bucket_type = membase,
        bucket_config = BucketConfig,
-       bucket_map = NewMap,
-       bucket_options = BucketOptions}.
+       bucket_map = NewMap}.
 
 validate_failover_services_safety(_Snapshot, Nodes, _,
                                   #{skip_safety_check := true}) ->
@@ -695,10 +678,9 @@ janitor_buckets(BucketsParams, Nodes) ->
     CleanupOptions = janitor_cleanup_options(Nodes),
     JanitorParams =
         lists:map(
-          fun({Bucket, #failover_params{bucket_options = BucketOptions,
-                                        bucket_map = NewMap}}) ->
+          fun({Bucket, #failover_params{bucket_map = NewMap}}) ->
                   true = (NewMap =/= []),
-                  {Bucket, maybe_add_hibernation_hint(BucketOptions)}
+                  {Bucket, []}
           end, BucketsParams),
 
     try
@@ -733,14 +715,6 @@ janitor_buckets(BucketsParams, Nodes) ->
                              "failed after failover of ~p: ~p",
                              [Buckets, Nodes, {T,E,S}]),
             [{Bucket, janitor_failed} || Bucket <- Buckets]
-    end.
-
-maybe_add_hibernation_hint(FailoverOptions) ->
-    case maps:get(unpause_checked_hint, FailoverOptions, false) of
-        true ->
-            [{unpause_checked_hint, true}];
-        _ ->
-            []
     end.
 
 janitor_cleanup_options(FailedNodes) ->
@@ -1197,13 +1171,11 @@ failover_buckets_prep_test_body() ->
     ?assertEqual(length(PrepResults), 5),
 
     #failover_params{bucket_type = B1Type,
-                     bucket_map = B1NewMap,
-                     bucket_options = B1Opt} = proplists:get_value(
-                                                 "B1", PrepResults),
+                     bucket_map = B1NewMap} = proplists:get_value(
+                                                "B1", PrepResults),
     ?assertEqual(B1Type, membase),
     ?assertEqual(B1NewMap,
                  [[b, undefined],[c, undefined]]),
-    ?assertEqual(maps:get(unpause_checked_hint, B1Opt), true),
 
     #failover_params{bucket_type = B2Type,
                      bucket_map = B2NewMap} = proplists:get_value(
@@ -1236,13 +1208,9 @@ failover_buckets_group_test_body() ->
                 fun (JanitorParams, _CleanupOpts) ->
                         Expected = ["B1", "B4", "B5"],
                         lists:map(
-                          fun({Bucket, Opts}) ->
+                          fun({Bucket, _Opts}) ->
                                   ?assertEqual(true,
                                                lists:member(Bucket, Expected)),
-                                  Exists =
-                                      proplists:get_value(unpause_checked_hint,
-                                                          Opts),
-                                  ?assertEqual(true, Exists),
                                   {Bucket, ok}
                           end, JanitorParams)
                 end),

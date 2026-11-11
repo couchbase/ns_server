@@ -13,7 +13,6 @@
 
 -include("ns_common.hrl").
 -include_lib("ns_common/include/cut.hrl").
--include("bucket_hibernation.hrl").
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
@@ -24,7 +23,6 @@
 
 -type busy() :: rebalance_running |
                 in_recovery |
-                in_bucket_hibernation |
                 in_buckets_shutdown |
                 {running_op, op()}.
 
@@ -63,13 +61,6 @@
                             reply_to,
                             opts}).
 
--record(bucket_hibernation_state,
-        {hibernation_manager :: pid(),
-         bucket :: bucket_name(),
-         op  :: pause_bucket | resume_bucket,
-         stop_tref = undefined :: undefined | reference(),
-         stop_reason = undefined :: term()}).
-
 %% Shared state for any "running_op"
 -record(op_state,
         {manager        :: pid(),
@@ -93,10 +84,6 @@
          update_bucket/5,
          delete_bucket/1,
          flush_bucket/1,
-         start_pause_bucket/1,
-         stop_pause_bucket/1,
-         start_resume_bucket/2,
-         stop_resume_bucket/1,
          failover/2,
          start_failover/2,
          try_autofailover/2,
@@ -142,10 +129,6 @@
 -define(JANITOR_RUN_TIMEOUT,    ?get_timeout(ensure_janitor_run, 30000)).
 -define(JANITOR_INTERVAL,       ?get_param(janitor_interval, 5000)).
 -define(STOP_REBALANCE_TIMEOUT, ?get_timeout(stop_rebalance, 10000)).
--define(STOP_PAUSE_BUCKET_TIMEOUT,
-        ?get_timeout(stop_pause_bucket, 10 * 1000)). %% 10 secs.
--define(STOP_RESUME_BUCKET_TIMEOUT,
-        ?get_timeout(stop_pause_bucket, 10 * 1000)). %% 10 secs.
 -define(DEFAULT_RETRIES_IF_LEAVING_CLUSTER,
         ?get_param(default_retries_if_ejecting, 2)).
 -define(EJECTING_ORCHESTRATOR_WAIT_TIMEOUT,
@@ -166,7 +149,6 @@
          janitor_running/2, janitor_running/3,
          rebalancing/2, rebalancing/3,
          recovery/2, recovery/3,
-         bucket_hibernation/3,
          running_op/2, running_op/3,
          buckets_shutdown/3,
          ejecting/2]).
@@ -252,7 +234,6 @@ update_bucket(BucketType, StorageMode, BucketName, UpdatedProps, Options) ->
 %% and {exit, ...} if bucket does not really exists
 -spec delete_bucket(bucket_name()) ->
                            ok | rebalance_running | in_recovery |
-                           in_bucket_hibernation |
                            {shutdown_failed, [node()]} |
                            shutdown_incomplete |
                            {exit, {not_found, bucket_name()}, _}.
@@ -268,50 +249,6 @@ delete_bucket(BucketName) ->
           {old_style_flush_failed, _, _}.
 flush_bucket(BucketName) ->
     call({start_op, flush_bucket, [{bucket, BucketName}]}, infinity).
-
--spec start_pause_bucket(Args :: #bucket_hibernation_op_args{}) ->
-          ok | busy() |
-          bucket_not_found |
-          not_supported |
-          bucket_type_not_supported |
-          no_width_parameter |
-          requires_rebalance |
-          full_servers_unavailable |
-          failed_service_nodes |
-          map_servers_mismatch.
-start_pause_bucket(Args) ->
-    call({{bucket_hibernation_op, {start, pause_bucket}},
-          {Args, []}}).
-
--spec stop_pause_bucket(bucket_name()) ->
-    ok |
-    in_recovery |
-    rebalance_running |
-    bucket_not_found |
-    not_running_pause_bucket |
-    in_bucket_hibernation |
-    [Errors :: bucket_not_found | not_running_pause_bucket].
-stop_pause_bucket(Bucket) ->
-    call({{bucket_hibernation_op, {stop, pause_bucket}}, [Bucket]}).
-
--spec start_resume_bucket(#bucket_hibernation_op_args{}, list()) ->
-          ok | busy() |
-          {need_more_space, term()} |
-          bucket_exists.
-start_resume_bucket(Args, Metadata) ->
-    call({{bucket_hibernation_op, {start, resume_bucket}},
-          {Args, [Metadata]}}).
-
--spec stop_resume_bucket(bucket_name()) ->
-    ok |
-    rebalance_running |
-    in_recovery |
-    bucket_not_found |
-    not_running_resume_bucket |
-    in_buckets_shutdown |
-    [Errors :: bucket_not_found | not_running_resume_bucket].
-stop_resume_bucket(Bucket) ->
-    call({{bucket_hibernation_op, {stop, resume_bucket}}, [Bucket]}).
 
 %% The second argument can be a boolean or a map. Pre-7.9 compat this will
 %% be a boolean. Post-7.9 compat this will be a map. This can be update
@@ -508,7 +445,6 @@ request_janitor_run(Item) ->
 -spec ensure_janitor_run(janitor_item()) ->
                                 ok |
                                 in_recovery |
-                                in_bucket_hibernation |
                                 {running_op, op()} |
                                 rebalance_running |
                                 janitor_failed |
@@ -542,7 +478,6 @@ ensure_janitor_run(Item, Timeout) ->
           {ok, binary()} | ok | in_progress |
           nodes_mismatch |
           no_active_nodes_left | in_recovery |
-          in_bucket_hibernation |
           {running_op, op()} |
           in_buckets_shutdown | {nodes_down, [atom()]} |
           delta_recovery_not_possible | no_kv_nodes_left |
@@ -613,7 +548,6 @@ stop_rebalance() ->
                             {ok, UUID, RecoveryMap} |
                             unsupported |
                             rebalance_running |
-                            in_bucket_hibernation |
                             {running_op, op()} |
                             not_present |
                             not_needed |
@@ -652,7 +586,6 @@ commit_vbucket(Bucket, UUID, VBucket) ->
     call({commit_vbucket, Bucket, UUID, VBucket}).
 
 -spec stop_recovery(bucket_name(), UUID) -> ok | bad_recovery |
-                                            in_bucket_hibernation |
                                             {running_op, op()}
               when UUID :: binary().
 stop_recovery(Bucket, UUID) ->
@@ -932,9 +865,6 @@ handle_info({cleanup_done, UnsafeNodes, ID}, janitor_running,
 
 handle_info({timeout, _TRef, stop_timeout} = Msg, rebalancing, StateData) ->
     ?MODULE:rebalancing(Msg, StateData);
-
-handle_info(Msg, bucket_hibernation, StateData) ->
-    handle_info_in_bucket_hibernation(Msg, StateData);
 
 handle_info(Msg, buckets_shutdown, StateData) ->
     handle_info_in_buckets_shutdown(Msg, StateData);
@@ -1405,30 +1335,7 @@ idle({start_op, Op, Params}, From, _State) ->
             ?log_debug("Operation ~p with params = ~p failed with ~p",
                        [Op, Params, Error]),
             {keep_state_and_data, {reply, From, Error}}
-    end;
-
-%% Start Pause/Resume bucket operations.
-idle({{bucket_hibernation_op, {start, Op}},
-      {#bucket_hibernation_op_args{bucket = Bucket} = Args,
-       ExtraArgs}}, From, _State) ->
-    Result =
-        case Op of
-            pause_bucket ->
-                hibernation_utils:check_allow_pause_op(Bucket);
-            resume_bucket ->
-                [Metadata] = ExtraArgs,
-                hibernation_utils:check_allow_resume_op(Bucket, Metadata)
-        end,
-
-    case Result of
-        {ok, RunOpExtraArgs} ->
-            run_hibernation_op(
-              Op, Args, ExtraArgs ++ RunOpExtraArgs, From);
-        {error, Error} ->
-            {keep_state_and_data, [{reply, From, Error}]}
-    end;
-idle({{bucket_hibernation_op, {stop, Op}}, [_Bucket]}, From, _State) ->
-    {keep_state_and_data, {reply, From, not_running(Op)}}.
+    end.
 
 start_preparing_fusion_rebalance(KeepNodes, SnapshotLifetime, ReplyTo) ->
     PlanUUID = couch_uuids:random(),
@@ -1591,51 +1498,6 @@ recovery(stop_rebalance, From, _State) ->
 recovery(_Event, From, _State) ->
     {keep_state_and_data, [{reply, From, in_recovery}]}.
 
-bucket_hibernation({try_autofailover, Nodes, Options}, From, State) ->
-    {keep_state, stop_bucket_hibernation_op(
-                   State, {try_autofailover, From, Nodes, Options})};
-
-bucket_hibernation({{bucket_hibernation_op, {stop, Op}} = Msg, [Bucket]}, From,
-                   #bucket_hibernation_state{
-                      op = Op,
-                      bucket = Bucket} = State) ->
-    {keep_state, stop_bucket_hibernation_op(State, Msg),
-     [{reply, From, ok}]};
-
-%% Handle the cases when {stop, Op} doesn't match the current running Op, i.e:
-%% 1. {stop, pause_bucket} while resume_bucket is running.
-%% 2. {stop, resume_bucket} while pause_bucket is running.
-%% 3. {stop, pause_bucket}/{stop, resume_bucket} for a bucket that isn't
-%%    currently being paused/resumed.
-
-bucket_hibernation({{bucket_hibernation_op, {stop, Op}}, [Bucket]}, From,
-                   #bucket_hibernation_state{bucket = HibernatingBucket,
-                                             op = RunningOp}) ->
-    Reply =
-        if
-            Op =:= RunningOp ->
-                bucket_not_found;
-            Bucket =:= HibernatingBucket ->
-                not_running(Op);
-            true ->
-                [bucket_not_found, not_running(Op)]
-        end,
-
-    {keep_state_and_data, [{reply, From, Reply}]};
-
-bucket_hibernation(
-  {{bucket_hibernation_op, {start, _Op}}, _Args},
-  From, State) ->
-    {keep_state_and_data, [{reply, From, build_error(State)}]};
-
-%% Handle other msgs that come while ns_orchestrator is in the
-%% bucket_hibernation_state.
-
-bucket_hibernation(stop_rebalance, From, _State) ->
-    {keep_state_and_data, [{reply, From, not_rebalancing}]};
-bucket_hibernation(_Msg, From, _State) ->
-    {keep_state_and_data, [{reply, From, in_bucket_hibernation}]}.
-
 running_op({try_autofailover, Nodes, Options} = Reason, From,
            State = #op_state{op = Op, manager = Manager}) ->
     ?log_debug("Stopping operation ~p due to ~p", [Op, Reason]),
@@ -1659,21 +1521,10 @@ ejecting(Event, _State) ->
     ?log_info("Ignoring event ~p while leaving the cluster.", [Event]),
     keep_state_and_data.
 
-ejecting({{bucket_hibernation_op, {stop, Op}}, [_Bucket]}, From, _State) ->
-    {keep_state_and_data, {reply, From, not_running(Op)}};
 ejecting(stop_rebalance, From, _State) ->
     {keep_state_and_data, [{reply, From, not_rebalancing}]};
 ejecting(_, From, _State) ->
     {keep_state_and_data, [{reply, From, {orchestrator_ejecting, self()}}]}.
-
-build_error(#bucket_hibernation_state{
-              bucket = Bucket,
-              op = Op}) ->
-    {[{<<"message">>,
-       <<"Cannot pause/resume bucket, while another bucket is "
-         "being paused/resumed.">>},
-      {<<"bucket">>, list_to_binary(Bucket)},
-      {<<"op">>, Op}]}.
 
 buckets_shutdown({try_autofailover, Nodes, Options}, From, State) ->
     lists:foreach(
@@ -1783,29 +1634,6 @@ do_request_janitor_run(Item, Fun, FsmState, State) ->
                               []
                       end,
     {next_state, FsmState, State, MaybeNewTimeout}.
-
-run_hibernation_op(Op,
-                   #bucket_hibernation_op_args{
-                      bucket = Bucket,
-                      remote_path = RemotePath,
-                      blob_storage_region = BlobStorageRegion,
-                      rate_limit = RateLimit} = Args,
-                   ExtraArgs, From) ->
-    hibernation_utils:log_hibernation_event(initiated, Op, Bucket),
-
-    Manager = hibernation_manager:run_op(Op, Args, ExtraArgs),
-
-    ale:info(?USER_LOGGER, "Starting hibernation operation (~p) for bucket: "
-             "~p, RemotePath - ~p, BlobStorageRegion - ~p, "
-             "RateLimit - ~.2f MiB/s.",
-             [Op, Bucket, RemotePath, BlobStorageRegion, RateLimit / ?MIB]),
-
-    hibernation_utils:set_hibernation_status(Bucket, {Op, running}),
-    {next_state, bucket_hibernation,
-     #bucket_hibernation_state{hibernation_manager = Manager,
-                               bucket = Bucket,
-                               op = Op},
-     [{reply, From, ok}]}.
 
 perform_bucket_flushing(BucketName, BucketConfig) ->
     RV = do_perform_bucket_flushing(BucketName, BucketConfig),
@@ -2682,110 +2510,6 @@ maybe_reply_to({shutdown, stop}, State) ->
     maybe_reply_to(stopped_by_user, State);
 maybe_reply_to(Reason, #rebalancing_state{reply_to = ReplyTo}) ->
     gen_statem:reply(ReplyTo, Reason).
-
-%% Handler for messages that come to the gen_statem in bucket_hibernation
-%% state.
-handle_info_in_bucket_hibernation(
-  {timeout, TRef, {Op, stop}},
-  #bucket_hibernation_state{
-     hibernation_manager = Manager,
-     stop_tref = TRef,
-     stop_reason = StopReason,
-     bucket = Bucket,
-     op = Op}) ->
-    %% The hibernation_manager couldn't be gracefully killed - brutally kill it
-    %% at the end of the graceful kill timeout.
-    misc:unlink_terminate_and_wait(Manager, kill),
-    handle_hibernation_manager_shutdown(StopReason, Bucket, Op),
-    maybe_try_autofailover_in_idle_state(StopReason);
-
-handle_info_in_bucket_hibernation(
-  {'EXIT', Manager, Reason},
-  #bucket_hibernation_state{
-     hibernation_manager = Manager,
-     bucket = Bucket,
-     op = Op,
-     stop_tref = TRef,
-     stop_reason = StopReason}) ->
-    cancel_stop_timer(TRef),
-    handle_hibernation_manager_exit(Reason, Bucket, Op),
-    maybe_try_autofailover_in_idle_state(StopReason);
-
-handle_info_in_bucket_hibernation(Msg, State) ->
-    ?log_debug("Message ~p ignored in State: ~p", [Msg, State]),
-    keep_state_and_data.
-
--spec handle_hibernation_manager_exit(Reason, Bucket, Op) -> ok
-    when Reason :: normal | shutdown | {shutdown, stop} | any(),
-         Bucket :: bucket_name(),
-         Op :: pause_bucket | resume_bucket.
-
-handle_hibernation_manager_exit(normal, Bucket, Op) ->
-    ale:debug(?USER_LOGGER, "~p done for Bucket ~p.",
-              [Op, Bucket]),
-
-    ok = testconditions:check_test_condition(
-           exit_ns_orchestrator_after_hibernation_op_done),
-
-    hibernation_utils:update_hibernation_status(completed),
-    hibernation_utils:log_hibernation_event(completed, Op, Bucket),
-
-    case Op of
-        resume_bucket ->
-            %% Run janitor right after, so topology information can be
-            %% refreshed quickly
-            request_janitor_run({bucket, Bucket});
-        _ ->
-            ok
-    end;
-handle_hibernation_manager_exit(shutdown, Bucket, Op) ->
-    handle_hibernation_manager_shutdown(shutdown, Bucket, Op);
-handle_hibernation_manager_exit({shutdown, _} = Reason, Bucket, Op) ->
-    handle_hibernation_manager_shutdown(Reason, Bucket, Op);
-handle_hibernation_manager_exit(Reason, Bucket, Op) ->
-    ale:error(?USER_LOGGER, "~p for Bucket ~p failed. Reason: ~p",
-              [Op, Bucket, Reason]),
-    hibernation_utils:log_hibernation_event(failed, Op, Bucket),
-    hibernation_utils:update_hibernation_status(failed).
-
-handle_hibernation_manager_shutdown(Reason, Bucket, Op) ->
-    ale:debug(?USER_LOGGER, "~p for Bucket ~p stopped. Reason: ~p.",
-              [Op, Bucket, Reason]),
-    hibernation_utils:log_hibernation_event(stopped, Op, Bucket),
-    hibernation_utils:update_hibernation_status(stopped).
-
--spec not_running(Op :: pause_bucket | resume_bucket) -> atom().
-not_running(Op) ->
-    list_to_atom("not_running_" ++ atom_to_list(Op)).
-
-get_hibernation_op_stop_timeout(pause_bucket) ->
-    ?STOP_PAUSE_BUCKET_TIMEOUT;
-get_hibernation_op_stop_timeout(resume_bucket) ->
-    ?STOP_RESUME_BUCKET_TIMEOUT.
-
-stop_bucket_hibernation_op(#bucket_hibernation_state{
-                             hibernation_manager = Manager,
-                             op = Op,
-                             stop_tref = undefined} = State, Reason) ->
-    exit(Manager, {shutdown, stop}),
-    TRef = erlang:start_timer(
-             get_hibernation_op_stop_timeout(Op), self(), {stop, Op}),
-    State#bucket_hibernation_state{stop_tref = TRef,
-                                   stop_reason = Reason};
-%% stop_tref is not 'undefined' and therefore a previously initated stop is
-%% current running; do a simple pass-through and update the stop_reason
-%% if necessary.
-stop_bucket_hibernation_op(State, Reason) ->
-    %% If we receive a try_autofailover while we are stopping a bucket
-    %% hibernation op - we simply update the stop_reason with the
-    %% try_autofailover one, to process the autofailover message after the
-    %% bucket_hibernation op has been stopped.
-    case Reason of
-        {try_autofailover, _, _, _} ->
-            State#bucket_hibernation_state{stop_reason = Reason};
-        _ ->
-            State
-    end.
 
 handle_info_in_buckets_shutdown({'EXIT', Pid, Reason}, State) ->
     {[Ctx], NewState} =

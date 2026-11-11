@@ -26,8 +26,6 @@
 -export([set_service_manager/3, unset_service_manager/3]).
 -export([get_node_infos/3, prepare_rebalance/7, start_rebalance/7]).
 -export([get_params/2]).
--export([prepare_pause_bucket/5, pause_bucket/5]).
--export([prepare_resume_bucket/6, resume_bucket/6]).
 -export([validate_bucket_config/4]).
 -export([validate_external_catalog_config/4]).
 -export([validate_external_collection_config/4]).
@@ -72,8 +70,7 @@
           get_tasks_worker :: undefined | pid(),
           topology_worker :: undefined | pid(),
 
-          type :: undefined | rebalance | failover | pause_bucket |
-                  resume_bucket | dry_run_resume_bucket |
+          type :: undefined | rebalance | failover |
                   validate_bucket_config |
                   validate_external_catalog_config |
                   validate_external_collection_config
@@ -227,37 +224,6 @@ start_rebalance(Service, Node, Manager, RebalanceId, Type, KeepNodes,
         end,
 
     gen_server:call({server_name(Service), Node}, Call, ?OUTER_TIMEOUT).
-
-prepare_pause_bucket(Service, Nodes, Id, Args, Manager) ->
-    Result = multi_call(Nodes, Service,
-                        {if_service_manager, Manager,
-                         {prepare_pause_bucket, Id, Args}},
-                        ?OUTER_TIMEOUT),
-    handle_multicall_result(Service, prepare_pause_bucket, Result,
-                            fun just_ok/1).
-
-pause_bucket(Service, Node, Id, Args, Manager) ->
-    Observer = self(),
-    gen_server:call({server_name(Service), Node},
-                    {if_service_manager, Manager,
-                     {pause_bucket, Id, Args, Observer}},
-                    ?OUTER_TIMEOUT).
-
-prepare_resume_bucket(Service, Nodes, Id, Args, DryRun, Manager) ->
-    Result = multi_call(Nodes, Service,
-                        {if_service_manager, Manager,
-                         {prepare_resume_bucket,
-                          Id, Args, DryRun}},
-                        ?OUTER_TIMEOUT),
-    handle_multicall_result(Service, prepare_resume_bucket, Result,
-                            fun just_ok/1).
-
-resume_bucket(Service, Node, Id, Args, DryRun, Manager) ->
-    Observer = self(),
-    gen_server:call({server_name(Service), Node},
-                    {if_service_manager, Manager,
-                     {resume_bucket, Id, Args, DryRun, Observer}},
-                    ?OUTER_TIMEOUT).
 
 %% justReturnParams controls partial-success handling of
 %% validate_bucket_config against services:
@@ -688,45 +654,6 @@ do_handle_call({start_rebalance, Id, Type, KeepNodes, EjectNodes, Observer},
               handle_start_rebalance(Conn, Id, Type, KeepNodes,
                                      EjectNodes, Self, Observer)
       end);
-do_handle_call({prepare_pause_bucket, Id, Args},
-               From, State) ->
-    run_manager_task(
-      From, State,
-      fun (Conn) ->
-              handle_prepare_pause_bucket(Conn, Id, Args)
-      end);
-do_handle_call({pause_bucket, Id, Args, Observer},
-               From, State) ->
-    Self = self(),
-    State1 = State#state{type = pause_bucket},
-
-    run_manager_task(
-      From, State1,
-      fun (Conn) ->
-              handle_pause_bucket(Conn, Id, Args, Self, Observer)
-      end);
-do_handle_call({prepare_resume_bucket, Id, Args, DryRun},
-               From, State) ->
-    run_manager_task(
-      From, State,
-      fun (Conn) ->
-              handle_prepare_resume_bucket(Conn, Id, Args, DryRun)
-      end);
-do_handle_call({resume_bucket, Id, Args, DryRun, Observer},
-               From, State) ->
-    Self = self(),
-    State1 = case DryRun of
-                 true ->
-                     State#state{type = dry_run_resume_bucket};
-                 false ->
-                     State#state{type = resume_bucket}
-             end,
-
-    run_manager_task(
-      From, State1,
-      fun (Conn) ->
-              handle_resume_bucket(Conn, Id, Args, DryRun, Self, Observer)
-      end);
 do_handle_call(Call, From, State) ->
     ?log_error("Unexpected call ~p from ~p when in state~n~p",
                [Call, From, State]),
@@ -769,12 +696,10 @@ cancel_tasks(Conn, Tasks) ->
       end, Tasks).
 
 find_stale_tasks(#state{tasks = {_Rev, Tasks}} = _State) ->
-    %% Services expect the rebalance/pause/resume tasks to be cancelled before
-    %% the prepare tasks. Reorder these tasks accordingly.
+    %% Services expect the rebalance tasks to be cancelled before the prepare
+    %% tasks. Reorder these tasks accordingly.
     NonPrepareTasks =
-        find_tasks_by_types([?TASK_TYPE_REBALANCE,
-                             ?TASK_TYPE_PAUSE_BUCKET,
-                             ?TASK_TYPE_RESUME_BUCKET], Tasks),
+        find_tasks_by_type(?TASK_TYPE_REBALANCE, Tasks),
     PrepareTasks =
         find_tasks_by_type(?TASK_TYPE_PREPARED, Tasks),
 
@@ -994,15 +919,6 @@ handle_start_rebalance(Conn, Id, Type, KeepNodes, EjectNodes, Agent, Observer) -
                                              KeepNodes, EjectNodes)),
       Agent, Observer).
 
-handle_prepare_pause_bucket(Conn, Id, Args) ->
-    service_api:prepare_pause_bucket(Conn, Id, Args).
-
-handle_pause_bucket(Conn, Id, Args,
-                    Agent, Observer) ->
-    run_task_and_set_observer(
-      ?cut(service_api:pause_bucket(Conn, Id, Args)), Agent, Observer).
-
-
 handle_validate_bucket_config(Conn, BucketConfig, Options) ->
     service_api:validate_bucket_config(Conn, BucketConfig, Options).
 
@@ -1017,14 +933,6 @@ handle_validate_external_collection_config(Conn,
                                           Options) ->
     service_api:validate_external_collection_config(
       Conn, CollectionConfig, Options).
-
-handle_prepare_resume_bucket(Conn, Id, Args, DryRun) ->
-    service_api:prepare_resume_bucket(Conn, Id, Args, DryRun).
-
-handle_resume_bucket(Conn, Id, Args, DryRun, Agent, Observer) ->
-    run_task_and_set_observer(
-      ?cut(service_api:resume_bucket(Conn, Id, Args, DryRun)),
-      Agent, Observer).
 
 run_task_and_set_observer(Body, Agent, Observer) ->
     RV = Body(),
@@ -1053,12 +961,7 @@ validate_new_tasks(_) ->
     ok.
 
 get_task_type(Type) when Type =:= rebalance orelse Type =:= failover ->
-    ?TASK_TYPE_REBALANCE;
-get_task_type(pause_bucket) ->
-    ?TASK_TYPE_PAUSE_BUCKET;
-get_task_type(Type) when Type =:= dry_run_resume_bucket
-                         orelse Type =:= resume_bucket ->
-    ?TASK_TYPE_RESUME_BUCKET.
+    ?TASK_TYPE_REBALANCE.
 
 do_handle_new_tasks(#state{task_observer = undefined} = State) ->
     State;
@@ -1074,12 +977,7 @@ do_handle_new_tasks(#state{task_observer = Observer,
                 ?TASK_STATUS_RUNNING ->
                     handle_task_running(Observer, Task, State);
                 ?TASK_STATUS_FAILED ->
-                    handle_task_failed(Observer, Task, State);
-                ?TASK_STATUS_CANNOT_RESUME ->
-                    % TASK_STATUS_CANNOT_RESUME can only be received when the
-                    % current running task is dry_run_resume_bucket.
-                    dry_run_resume_bucket = Type,
-                    handle_task_cannot_resume(Observer, State)
+                    handle_task_failed(Observer, Task, State)
             end
     end.
 
@@ -1101,10 +999,6 @@ report_task_progress(Observer, Progress) ->
 handle_task_failed(Observer, Task, State) ->
     Error = get_default(errorMessage, Task, <<"unknown">>),
     report_task_failed(Observer, Error),
-    handle_unset_service_manager(State).
-
-handle_task_cannot_resume(Observer, State) ->
-    report_task_failed(Observer, cannot_resume_bucket),
     handle_unset_service_manager(State).
 
 report_task_failed(Observer, Error) ->

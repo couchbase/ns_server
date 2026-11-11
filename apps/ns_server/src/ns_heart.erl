@@ -220,8 +220,6 @@ current_status_quick(TS) ->
                   NewReady = case Status of
                                  warmed ->
                                      [Bucket | Ready];
-                                 paused ->
-                                     [Bucket | Ready];
                                  _ -> Ready
                              end,
                   {[Bucket | Active], NewReady}

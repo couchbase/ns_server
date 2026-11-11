@@ -426,7 +426,6 @@ compute_bucket_info_with_config(Id, Config, Snapshot, BucketConfig,
               || Node <- Servers]},
             {nodesExt, build_nodes_ext(AllServers, Config, Snapshot, AFamily,
                                        [])},
-            menelaus_web_buckets:build_hibernation_state(BucketConfig),
             build_cluster_capabilities()])},
     {ok, Rev, RevEpoch, ejson:encode(Json), BucketConfig}.
 

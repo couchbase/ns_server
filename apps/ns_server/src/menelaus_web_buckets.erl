@@ -19,7 +19,6 @@
 -include("ns_stats.hrl").
 -include("ns_bucket.hrl").
 -include_lib("ns_common/include/cut.hrl").
--include("bucket_hibernation.hrl").
 -include("cb_cluster_secrets.hrl").
 
 -define(CAS_GET_TIMEOUT, 60000).
@@ -35,10 +34,6 @@
          handle_bucket_delete/3,
          handle_bucket_update/3,
          handle_bucket_create/2,
-         handle_start_pause/1,
-         handle_start_resume/1,
-         handle_stop_pause/1,
-         handle_stop_resume/1,
          handle_bucket_flush/3,
          handle_compact_bucket/3,
          handle_purge_compact_bucket/3,
@@ -54,7 +49,6 @@
          maybe_cleanup_old_buckets/0,
          serve_short_bucket_info/2,
          serve_streaming_short_bucket_info/2,
-         build_hibernation_state/1,
          get_ddocs_list/2,
          parse_new_buckets/1,
          bucket_create_reply/1]).
@@ -452,14 +446,6 @@ build_bucket_placer_params(BucketConfig) ->
             [{width, Width}, {weight, ns_bucket:get_weight(BucketConfig)}]
     end.
 
-build_hibernation_state(BucketConfig) ->
-    case ns_bucket:get_hibernation_state(BucketConfig) of
-        undefined ->
-            [];
-        State ->
-            {hibernationState, State}
-    end.
-
 build_replica_index(BucketConfig) ->
     [{replicaIndex, proplists:get_value(replica_index, BucketConfig, true)} ||
         ns_bucket:can_have_views(BucketConfig)].
@@ -674,7 +660,6 @@ build_ns_server_bucket_info(BucketConfig) ->
        build_purge_interval_info(BucketConfig),
        build_replica_index(BucketConfig),
        build_bucket_placer_params(BucketConfig),
-       build_hibernation_state(BucketConfig),
        build_storage_limits(BucketConfig),
        build_throttle_limits(BucketConfig),
        build_bucket_rank(BucketConfig),
@@ -1357,97 +1342,6 @@ handle_bucket_create(PoolId, Req) ->
         throw:{error, couldnt_connect_to_service, Service} ->
             reply_couldnt_connect_to_service(Req, Service)
     end.
-
-assert_pause_resume_api_enabled() ->
-    menelaus_util:assert_config_profile_flag(enable_pause_resume).
-
-check_remote_path("s3://" ++ _REST = _RemotePath) ->
-    ok.
-
-validate_remote_path(Name, State) ->
-    validator:validate(
-      fun (Value) ->
-              try check_remote_path(Value)
-              catch _:_ -> {error, "Invalid remote path"}
-              end
-      end, Name, State).
-
-validators_start_hibernation() ->
-    [validator:required(bucket, _), validator:string(bucket, _),
-     validator:required(remote_path, _), validator:string(remote_path, _),
-     validate_remote_path(remote_path, _),
-     validator:required(blob_storage_region, _),
-     validator:string(blob_storage_region, _),
-     %% rate_limit is expressed in bytes/sec.
-     validator:required(rate_limit, _),
-     validator:integer(rate_limit, 1024, 250 * ?MIB, _),
-     validator:no_duplicate_keys(_),
-     validator:unsupported(_)].
-
-validators_stop_hibernation() ->
-    [validator:required(bucket, _), validator:string(bucket, _),
-     validator:no_duplicate_keys(_),
-     validator:unsupported(_)].
-
-handle_hibernation_response(Req, ok = _Response) ->
-    menelaus_util:reply_json(Req, [], 200);
-handle_hibernation_response(Req, {need_more_space, Zones} = _Response) ->
-    reply_json(Req, {[{error, need_more_space_error(Zones)}]}, 503);
-handle_hibernation_response(Req, Response) ->
-    reply_json(Req, {[{error, Response}]}, 400).
-
-process_req(Req, HandlerFunc, Validators) ->
-    validator:handle(fun (Params) ->
-                             handle_hibernation_response(Req,
-                                                         HandlerFunc(Params))
-                     end, Req, json, Validators(), #{strings => raw_byte_list}).
-
-handle_hibernation_request(Req, Func, Validators) ->
-    assert_pause_resume_api_enabled(),
-    process_req(Req, Func, Validators).
-
-handle_start_hibernation(Req, StartFunc) ->
-    handle_hibernation_request(
-      Req, fun(Params) ->
-                   Bucket = proplists:get_value(bucket, Params),
-                   RemotePath = proplists:get_value(remote_path, Params),
-                   BlobStorageRegion =
-                       proplists:get_value(blob_storage_region, Params),
-                   RateLimit =
-                       proplists:get_value(rate_limit, Params),
-                   StartFunc(#bucket_hibernation_op_args{
-                               bucket = Bucket,
-                               remote_path = RemotePath,
-                               blob_storage_region = BlobStorageRegion,
-                               rate_limit = RateLimit})
-           end, fun validators_start_hibernation/0).
-
-handle_start_pause(Req) ->
-    handle_start_hibernation(Req,
-                             fun ns_orchestrator:start_pause_bucket/1).
-handle_start_resume(Req) ->
-    handle_start_hibernation(
-      Req, fun(Args) ->
-                   case hibernation_utils:get_metadata_from_s3(Args) of
-                       {ok, Metadata} ->
-                           ns_orchestrator:start_resume_bucket(Args, Metadata);
-                       {error, Error} ->
-                           Error
-                   end
-           end).
-
-handle_stop_hibernation(Req, StopFunc) ->
-    handle_hibernation_request(
-      Req, fun(Params) ->
-                   Bucket = proplists:get_value(bucket, Params),
-                   StopFunc(Bucket)
-           end, fun validators_stop_hibernation/0).
-
-handle_stop_pause(Req) ->
-    handle_stop_hibernation(Req, fun ns_orchestrator:stop_pause_bucket/1).
-
-handle_stop_resume(Req) ->
-    handle_stop_hibernation(Req, fun ns_orchestrator:stop_resume_bucket/1).
 
 perform_warnings_validation(Ctx, ParsedProps, Errors) ->
     Errors ++

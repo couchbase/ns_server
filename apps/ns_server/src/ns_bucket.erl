@@ -57,7 +57,6 @@
          node_kv_backend_type/1,
          num_replicas_changed/1,
          create_bucket/4,
-         restore_bucket/4,
          delete_bucket/1,
          display_type/1,
          display_type/2,
@@ -139,9 +138,7 @@
          set_initial_map_and_uploaders/4,
          set_map_opts/2,
          set_servers/2,
-         set_restored_attributes/3,
          remove_servers_from_bucket/2,
-         clear_hibernation_state/1,
          update_bucket_props/2,
          update_bucket_props/4,
          update_bucket_props/5,
@@ -202,7 +199,6 @@
          get_width/1,
          get_weight/1,
          get_desired_servers/1,
-         get_hibernation_state/1,
          update_desired_servers/2,
          update_servers/2,
          get_expected_servers/1,
@@ -1421,14 +1417,6 @@ maybe_set_num_vbuckets(Config) ->
             Config
     end.
 
-restore_bucket(BucketName, NewConfig, BucketUUID, Manifest) ->
-    case is_valid_bucket_name(BucketName) of
-        true ->
-            do_create_bucket(BucketName, NewConfig, BucketUUID, Manifest);
-        {error, _} ->
-            {error, {invalid_bucket_name, BucketName}}
-    end.
-
 do_create_bucket(BucketName, Config, BucketUUID, Manifest) ->
     Result =
         chronicle_compat:txn(
@@ -2434,22 +2422,6 @@ set_initial_map_and_uploaders(Bucket, Map, Servers, MapOpts) ->
             Other
     end.
 
-set_restored_attributes(Bucket, Map, ServerList) ->
-    validate_map(Map),
-    {ok, OldBucketConfig} =
-        do_update_bucket_config(
-          Bucket,
-          fun (OldConfig) ->
-                  OldConfig1 =
-                      functools:chain(OldConfig,
-                                      [proplists:delete(hibernation_state, _),
-                                       proplists:delete(servers, _)]),
-                  OldConfig1 ++ [{map, Map}, {servers, ServerList}]
-          end),
-    master_activity_events:note_set_map(
-      Bucket, Map, proplists:get_value(map, OldBucketConfig, [])),
-    ok.
-
 -spec encode_map_opts(proplists:proplist()) -> non_neg_integer().
 encode_map_opts(MapOpts) ->
     erlang:phash2(MapOpts).
@@ -2483,13 +2455,6 @@ remove_servers_from_bucket(BucketConfig, ToRemoveServers) ->
     Servers = get_servers(BucketConfig),
     C1 = update_servers(Servers -- ToRemoveServers, BucketConfig),
     maybe_update_desired_servers(C1, ToRemoveServers).
-
-clear_hibernation_state(Bucket) ->
-    ok = update_bucket_config(
-           Bucket,
-           fun (OldConfig) ->
-                   proplists:delete(hibernation_state, OldConfig)
-           end).
 
 -spec update_servers_and_map_commits(config(), [node()], vbucket_map()) ->
           config().
@@ -3378,9 +3343,6 @@ build_compaction_settings_json(Settings) ->
           (_, Acc) ->
               Acc
       end, [], Settings).
-
-get_hibernation_state(Props) ->
-    proplists:get_value(hibernation_state, Props).
 
 get_width(Props) ->
     proplists:get_value(width, Props).

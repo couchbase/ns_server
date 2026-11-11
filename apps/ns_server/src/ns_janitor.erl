@@ -89,7 +89,7 @@ run_buckets_cleanup_activity(BucketsAndCfg, SnapShot, Options) ->
           fun () ->
                   ConfigPhaseRes =
                       [{Bucket,
-                        cleanup_with_membase_bucket_check_hibernation(
+                        cleanup_unfinished_fusion_restore(
                           Bucket, Options ++ BktOpts, BktConfig, SnapShot)} ||
                           {Bucket, {BktConfig, BktOpts}} <- BucketsAndCfg],
 
@@ -194,7 +194,7 @@ repeat_bucket_config_cleanup(Bucket, Options) ->
         ok ->
             ok;
         {ok, BucketConfig} ->
-            cleanup_with_membase_bucket_check_hibernation(
+            cleanup_unfinished_fusion_restore(
               Bucket, Options, BucketConfig, SnapShot)
     end.
 
@@ -216,46 +216,6 @@ update_servers(Bucket, Servers) ->
                "servers list for bucket ~p to ~p", [Bucket, Servers]),
 
     ns_bucket:set_servers(Bucket, Servers).
-
-unpause_bucket(Bucket, Nodes, Options) ->
-    case proplists:get_value(unpause_checked_hint, Options, false) of
-        true ->
-            ok;
-        false ->
-            hibernation_utils:unpause_bucket(Bucket, Nodes)
-    end.
-
-handle_hibernation_cleanup(Bucket, Options, BucketConfig, State = pausing) ->
-    Servers = ns_bucket:get_servers(BucketConfig),
-    case unpause_bucket(Bucket, Servers, Options) of
-        ok ->
-            ns_bucket:clear_hibernation_state(Bucket),
-            ?log_debug("Cleared hibernation state"),
-            repeat_bucket_config_cleanup(Bucket, Options);
-        _ ->
-            {error, hibernation_cleanup_failed, State}
-    end;
-handle_hibernation_cleanup(Bucket, _Options, _BucketConfig, State = resuming) ->
-    %% A bucket in "resuming" hibernation state during janitor cleanup is an
-    %% inactive bucket with no server list or map. It does not exist in
-    %% memcached so cleanup of it mostly involves a delete from the config.
-
-    case ns_bucket:delete_bucket(Bucket) of
-        {ok, _} ->
-            ns_janitor_server:delete_bucket_request(Bucket);
-        _ ->
-            {error, hibernation_cleanup_failed, State}
-    end.
-
-cleanup_with_membase_bucket_check_hibernation(Bucket, Options, BucketConfig,
-                                              Snapshot) ->
-    case ns_bucket:get_hibernation_state(BucketConfig) of
-        undefined ->
-            cleanup_unfinished_fusion_restore(Bucket, Options,
-                                              BucketConfig, Snapshot);
-        State ->
-            handle_hibernation_cleanup(Bucket, Options, BucketConfig, State)
-    end.
 
 cleanup_unfinished_fusion_restore(Bucket, Options, BucketConfig, Snapshot) ->
     case fusion_backup:restore_in_progress(BucketConfig) of

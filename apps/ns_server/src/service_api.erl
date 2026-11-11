@@ -11,14 +11,11 @@
 
 -include("ns_common.hrl").
 -include("service_api.hrl").
--include("bucket_hibernation.hrl").
 
 -export([shutdown/1, get_node_info/1,
          get_task_list/2, cancel_task/3,
          get_current_topology/2, get_params/1,
          prepare_topology_change/6, start_topology_change/6,
-         prepare_pause_bucket/3, pause_bucket/3,
-         prepare_resume_bucket/4, resume_bucket/4,
          health_check/1, is_safe/2, get_label/1,
          get_defragmented_utilization/2,
          validate_bucket_config/3,
@@ -63,22 +60,6 @@ start_topology_change(Pid, Id, Rev, Type, KeepNodes, EjectNodes) ->
     perform_service_manager_call(
       Pid, "StartTopologyChange",
       topology_change_req(Id, Rev, Type, KeepNodes, EjectNodes)).
-
-prepare_pause_bucket(Pid, Id, Args) ->
-    perform_service_manager_call(
-      Pid, "PreparePause", pause_req(Id, Args)).
-
-pause_bucket(Pid, Id, Args) ->
-    perform_service_manager_call(
-      Pid, "Pause", pause_req(Id, Args)).
-
-prepare_resume_bucket(Pid, Id, Args, DryRun) ->
-    perform_service_manager_call(
-      Pid, "PrepareResume", resume_req(Id, Args, DryRun)).
-
-resume_bucket(Pid, Id, Args, DryRun) ->
-    perform_service_manager_call(
-      Pid, "Resume", resume_req(Id, Args, DryRun)).
 
 validate_bucket_config(Pid, BucketConfig, ServiceOptions) ->
     %% justReturnParams is used on the frequent GET/read path. We can silence
@@ -190,38 +171,6 @@ topology_change_req(Id, Rev, Type, KeepNodes, EjectNodes) ->
       {type, encode_topology_change_type(Type)},
       {keepNodes, encode_keep_nodes(KeepNodes)},
       {ejectNodes, encode_eject_nodes(EjectNodes)}]}.
-
-pause_req(Id,
-          #bucket_hibernation_op_args{
-             bucket = Bucket,
-             remote_path = RemotePath,
-             blob_storage_region = BlobStorageRegion,
-             rate_limit = RateLimit}) ->
-    true = is_binary(Id),
-    true = is_integer(RateLimit),
-
-    {[{id, Id},
-      {bucket, list_to_binary(Bucket)},
-      {remotePath, list_to_binary(RemotePath)},
-      {blobStorageRegion, list_to_binary(BlobStorageRegion)},
-      {rateLimit, RateLimit}]}.
-
-resume_req(Id,
-          #bucket_hibernation_op_args{
-             bucket = Bucket,
-             remote_path = RemotePath,
-             blob_storage_region = BlobStorageRegion,
-             rate_limit = RateLimit}, DryRun) ->
-    true = is_binary(Id),
-    true = is_boolean(DryRun),
-    true = is_integer(RateLimit),
-
-    {[{id, Id},
-      {bucket, list_to_binary(Bucket)},
-      {remotePath, list_to_binary(RemotePath)},
-      {blobStorageRegion, list_to_binary(BlobStorageRegion)},
-      {rateLimit, RateLimit},
-      {dryRun, DryRun}]}.
 
 encode_rev(undefined) ->
     null;

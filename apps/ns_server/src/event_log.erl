@@ -161,22 +161,8 @@ event_details(memcached_cfg_changed) ->
     {8202, data, info, <<"Memcached configuration changed">>};
 event_details(bucket_autoreprovision) ->
     {8203, data, info, <<"Bucket auto reprovisioned">>};
-event_details(pause_bucket_initiated) ->
-    {8204, data, info, <<"Bucket pause initiated">>};
-event_details(pause_bucket_completed) ->
-    {8205, data, info, <<"Bucket pause completed">>};
-event_details(pause_bucket_failed) ->
-    {8206, data, info, <<"Bucket pause failed">>};
-event_details(pause_bucket_stopped) ->
-    {8207, data, info, <<"Bucket pause stopped">>};
-event_details(resume_bucket_initiated) ->
-    {8208, data, info, <<"Bucket resume initiated">>};
-event_details(resume_bucket_completed) ->
-    {8209, data, info, <<"Bucket resume completed">>};
-event_details(resume_bucket_failed) ->
-    {8210, data, info, <<"Bucket resume failed">>};
-event_details(resume_bucket_stopped) ->
-    {8211, data, info, <<"Bucket resume stopped">>};
+%% 8204-8211 were hibernation related events shipped in 7.6.0
+%% and removed in Ponyo
 event_details(external_collection_created) ->
     {8212, data, info, <<"External collection created">>};
 event_details(external_collection_modified) ->

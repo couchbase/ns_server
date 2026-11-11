@@ -1139,8 +1139,6 @@ busy_reply_str(rebalance_running) ->
     "Cannot ~s during rebalance";
 busy_reply_str(in_recovery) ->
     "Cannot ~s when cluster is in recovery mode";
-busy_reply_str(in_bucket_hibernation) ->
-    "Cannot ~s when pausing/resuming bucket";
 busy_reply_str(in_buckets_shutdown) ->
     "Cannot ~s during the bucket deletion";
 busy_reply_str({running_op, Op}) ->

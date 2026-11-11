@@ -11,36 +11,25 @@
 
 -include_lib("ns_common/include/cut.hrl").
 -include("ns_common.hrl").
--include("bucket_hibernation.hrl").
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 -endif.
 
 -export([rebalance/6,
-         failover/3,
-         pause_bucket/6,
-         resume_bucket/7]).
+         failover/3]).
 
 -record(rebalance_args, {keep_nodes = [] :: [node()],
                          eject_nodes = [] :: [node()],
                          delta_nodes = [] :: [node()]}).
 
-%% TODO: These default timeouts are a function of the blobStorage
-%% upload/download speeds and the size of the data - therefore needs
-%% re-evaluation.
-
--define(PAUSE_BUCKET_TIMEOUT, infinity).
--define(RESUME_BUCKET_TIMEOUT, infinity).
-
 -record(state, { parent :: pid(),
                  service_manager :: pid(),
                  service :: service(),
                  all_nodes :: [node()],
-                 op_type :: failover | rebalance | pause_bucket | resume_bucket,
+                 op_type :: failover | rebalance,
                  op_body :: function(),
-                 op_args :: #rebalance_args{} |
-                            {#bucket_hibernation_op_args{}, tuple()},
+                 op_args :: #rebalance_args{},
                  dynamic_topology = false :: boolean(),
                  progress_callback :: fun ((dict:dict()) -> any())}).
 
@@ -58,35 +47,6 @@ failover(Service, KeepNodes, Opts) ->
                                  fun rebalance_op/5,
                                  #rebalance_args{keep_nodes = KeepNodes},
                                  fun (_) -> ok end, Opts).
-
-pause_bucket(Service, Args, Snapshot, Nodes, ProgressCallback, Opts) ->
-    OpBody =
-        case Service of
-            kv ->
-                fun kv_pause_bucket_op/2;
-            _ ->
-                fun pause_bucket_op/5
-        end,
-
-    with_trap_exit_spawn_monitor(Service, pause_bucket, Nodes,
-                                 OpBody,
-                                 {Args, {Snapshot}},
-                                 ProgressCallback, Opts).
-
-resume_bucket(Service, Args, DryRun, ServerMapping, Nodes, ProgressCallback,
-              Opts) ->
-    OpBody =
-        case Service of
-            kv ->
-                fun kv_resume_bucket_op/2;
-            _ ->
-                fun resume_bucket_op/5
-        end,
-
-    with_trap_exit_spawn_monitor(Service, resume_bucket, Nodes,
-                                 OpBody,
-                                 {Args, {DryRun, ServerMapping}},
-                                 ProgressCallback, Opts).
 
 with_trap_exit_spawn_monitor(
   Service, Op, AllNodes, OpBody, OpArgs, ProgressCallback, Opts) ->
@@ -159,10 +119,6 @@ run_op(#state{parent = Parent} = State) ->
             exit(Reason)
     end.
 
-wait_for_agents(#state{service = kv,
-                       all_nodes = Nodes}) ->
-    {ok, Agents} = kv_hibernation_agent:get_agents(Nodes),
-    Agents;
 wait_for_agents(#state{op_type = Type,
                        service = Service,
                        all_nodes = AllNodes}) ->
@@ -191,25 +147,13 @@ wait_for_agents_timeout(Type) ->
 wait_for_agents_default_timeout(rebalance) ->
     60000;
 wait_for_agents_default_timeout(failover) ->
-    10000;
-wait_for_agents_default_timeout(pause_bucket) ->
-    10000;
-wait_for_agents_default_timeout(resume_bucket) ->
     10000.
 
-set_service_manager(#state{service = kv,
-                           all_nodes = Nodes,
-                           service_manager = Manager}) ->
-    ok = kv_hibernation_agent:set_service_manager(Nodes, Manager);
 set_service_manager(#state{service = Service,
                            all_nodes = AllNodes,
                            service_manager = Manager}) ->
     ok = service_agent:set_service_manager(Service, AllNodes, Manager).
 
-unset_service_manager_inner(#state{service = kv,
-                                   all_nodes = Nodes,
-                                   service_manager = Manager}) ->
-    kv_hibernation_agent:unset_service_manager(Nodes, Manager);
 unset_service_manager_inner(#state{service = Service,
                                    all_nodes = Nodes,
                                    service_manager = Manager}) ->
@@ -253,8 +197,6 @@ run_op_worker(#state{parent = Parent, op_type = Type} = State) ->
               end
       end).
 
-do_run_op(#state{service = kv} = State) ->
-    do_run_kv_op(State);
 do_run_op(#state{op_body = OpBody,
                  op_args = OpArgs,
                  service = Service,
@@ -329,10 +271,6 @@ leader_candidates(#state{op_type = Op,
                          op_args = OpArgs}) when Op =:= rebalance;
                                                  Op =:= failover ->
     #rebalance_args{keep_nodes = Nodes} = OpArgs,
-    Nodes;
-leader_candidates(#state{op_type = Op,
-                         all_nodes = Nodes}) when Op =:= pause_bucket;
-                                                  Op =:= resume_bucket ->
     Nodes.
 
 rebalance_op(#state{
@@ -377,30 +315,6 @@ rebalance_op(#state{
                                        Id, Type, KeepNodesArg, EjectNodesArg),
     State#state{dynamic_topology = DynamicTopology}.
 
-pause_bucket_op(#state{service = Service,
-                       all_nodes = Nodes,
-                       service_manager = Manager} = State,
-                {#bucket_hibernation_op_args{} = Args, _ExtraArgs},
-                Id, Leader, _NodesInfo) ->
-    ok = testconditions:check_test_condition({pause_bucket, Service}),
-    ok = service_agent:prepare_pause_bucket(Service, Nodes, Id, Args, Manager),
-    ok = service_agent:pause_bucket(Service, Leader, Id, Args, Manager),
-    State.
-
-resume_bucket_op(#state{service = Service,
-                        all_nodes = Nodes,
-                        service_manager = Manager} = State,
-                 {#bucket_hibernation_op_args{} = Args,
-                  {DryRun, _ServerMapping}},
-                 Id, Leader, _NodesInfo) ->
-    ok = testconditions:check_test_condition({{resume_bucket, DryRun},
-                                                 Service}),
-    ok = service_agent:prepare_resume_bucket(
-           Service, Nodes, Id, Args, DryRun, Manager),
-    ok = service_agent:resume_bucket(
-           Service, Leader, Id, Args, DryRun, Manager),
-    State.
-
 build_rebalance_args(KeepNodes, EjectNodes, DeltaNodes0, NodeInfos0) ->
     NodeInfos = dict:from_list(NodeInfos0),
     DeltaNodes = sets:from_list(DeltaNodes0),
@@ -444,42 +358,6 @@ pick_leader(NodeInfos, KeepNodes) ->
           end, NodeInfos),
 
     Leader.
-
-do_run_kv_op(#state{
-                all_nodes = Nodes,
-                op_type = Op,
-                op_body = OpBody,
-                op_args = OpArgs} = State) ->
-    ?log_debug("Starting kv hibernation operation: ~p, on Nodes: ~p",
-               [Op, Nodes]),
-
-    OpBody(State, OpArgs).
-
-kv_pause_bucket_op(#state{all_nodes = Nodes,
-                          service_manager = Manager} = State,
-                   {Args, {Snapshot}}) ->
-    ok = hibernation_utils:upload_metadata_to_s3(Args, Snapshot),
-    hibernation_utils:run_hibernation_op(
-      fun (Node) ->
-              ok = kv_hibernation_agent:pause_bucket(Args, Node, Manager)
-      end, Nodes, ?PAUSE_BUCKET_TIMEOUT),
-    State.
-
-kv_resume_bucket_op(#state{all_nodes = Nodes,
-                           service_manager = Manager} = State,
-                    {#bucket_hibernation_op_args{
-                        remote_path = RemotePath} = Args,
-                     {_DryRun, ServerMapping}}) ->
-    hibernation_utils:run_hibernation_op(
-      fun (Node) ->
-              {ok, OldNodeName} = maps:find(Node, ServerMapping),
-              SourceRemotePath = hibernation_utils:get_node_data_remote_path(
-                                   RemotePath, OldNodeName),
-              ok = kv_hibernation_agent:resume_bucket(
-                     Args#bucket_hibernation_op_args{
-                       remote_path = SourceRemotePath}, Node, Manager)
-      end, Nodes, ?RESUME_BUCKET_TIMEOUT),
-    State.
 
 -ifdef(TEST).
 

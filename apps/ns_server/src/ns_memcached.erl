@@ -70,7 +70,7 @@
                               {expected_next_state, active | replica}.
 -export_type([set_vbucket_option/0]).
 
--type status() :: connecting | init | connected | warmed | paused.
+-type status() :: connecting | init | connected | warmed.
 
 -record(state, {
                 running_fast = 0,
@@ -106,7 +106,6 @@
          bucket_statuses/0,
          bucket_statuses/1,
          get_all_buckets_details/0,
-         get_bucket_state/1,
          mark_warmed/2,
          disable_traffic/2,
          set_data_ingress/2,
@@ -122,8 +121,6 @@
          local_connected_and_list_vbucket_details/2,
          set_vbucket/3, set_vbucket/4,
          set_vbuckets/2,
-         pause_bucket/1,
-         unpause_bucket/1,
          stats/2,
          warmup_stats/1,
          raw_stats/5,
@@ -327,8 +324,6 @@ handle_call(connected_and_list_vbuckets, From, State) ->
     handle_connected_call(list_vbuckets, From, State);
 handle_call({connected_and_list_vbucket_details, Keys}, From, State) ->
     handle_connected_call({get_vbucket_details_stats, all, Keys}, From, State);
-handle_call(warmed, _From, #state{status = paused} = State) ->
-    {reply, false, State};
 handle_call(warmed, From, #state{status = warmed} = State) ->
     %% A bucket is set to "warmed" state in ns_memcached,
     %% after the bucket is loaded in memcached and ns_server
@@ -343,10 +338,6 @@ handle_call(warmed, From, #state{status = warmed} = State) ->
     %% responsive.
     handle_call(verify_warmup, From, State);
 handle_call(warmed, _From, State) ->
-    {reply, false, State};
-handle_call(paused, _From, #state{status = paused} = State) ->
-    {reply, true, State};
-handle_call(paused, _From, State) ->
     {reply, false, State};
 handle_call(status, From, #state{status = warmed} = State) ->
     handle_call(verify_warmup_status, From, State);
@@ -371,37 +362,6 @@ handle_call(disable_traffic, _From, #state{bucket_uuid = BucketUUID} = State) ->
             end;
         _ ->
             {reply, bad_status, State}
-    end;
-handle_call(prepare_pause_bucket, _From,
-            #state{sock = Sock, worker_pids = WorkerPids,
-                   control_queue = ControlQPid} = State) ->
-    %% Memcached will close all selected sockets when it processes the pause,
-    %% so prepare for a graceful pause so that it doesn't crash ns_memcached
-    [misc:unlink_terminate_and_wait(Pid, shutdown) ||
-        Pid <- [ControlQPid | WorkerPids]],
-    ok = mc_client_binary:deselect_bucket(Sock),
-    ?log_debug("Prepare pause completed"),
-    {reply, ok, State#state{worker_pids = [], control_queue = undefined}};
-handle_call(complete_pause_bucket, _From, #state{bucket=Bucket} = State) ->
-    ?log_debug("Pausing completed for bucket: ~p", [Bucket]),
-    {reply, ok, State#state{status=paused}};
-handle_call({unpause_bucket, Bucket}, _From, #state{bucket = Bucket,
-                                                    sock = Sock} = State) ->
-    ?log_info("Unpausing bucket: ~p", [Bucket]),
-    case mc_client_binary:unpause_bucket(Sock, Bucket) of
-        ok ->
-            ?log_debug("Unpaused bucket: ~p", [Bucket]),
-            %% Happens on pause failure, at that point we unpause and
-            %% re-initialize
-            {stop, unpaused, ok, State};
-        {memcached_error,key_eexists,_} ->
-            ?log_debug("Bucket ~p already unpaused", [Bucket]),
-            %% Re-initialize in this case as well because this also happens on
-            %% pause failure
-            {stop, unpaused, ok, State};
-        {memcached_error, _, _} = Error ->
-            ?log_error("Unpausing bucket ~p failed: ~p", [Bucket, Error]),
-            {reply, Error, State}
     end;
 handle_call({set_bucket_data_ingress, Status}, _From, State) ->
     case mc_client_binary:set_bucket_data_ingress(
@@ -987,13 +947,6 @@ do_handle_call({get_keys, VBuckets, Params, Identity}, _From,
             {compromised_reply, RV, State}
     end;
 
-do_handle_call(pause_bucket_stub, _From, State) ->
-    ?log_debug("Pause stub called"),
-    {reply, ok, State};
-do_handle_call(unpause_bucket_stub, _From, State) ->
-    ?log_debug("UnPause stub called"),
-    {reply, ok, State};
-
 do_handle_call(_, _From, State) ->
     {reply, unhandled, State}.
 
@@ -1135,11 +1088,6 @@ handle_info({connect_done, WorkersCount, RV},
                     erlang:send_after(?KEY_NOT_AVAILABLE_RETRY_INTERVAL, Self,
                                       {connect_done, WorkersCount, RV}),
                     {noreply, State};
-                {error, bucket_paused} ->
-                    ?log_debug("Bucket is paused: ~p", [Bucket]),
-                    {noreply, State#state{start_time = os:timestamp(),
-                                          sock = Sock,
-                                          status = paused}};
                 Error ->
                     ?log_info("ensure_bucket failed: ~p", [Error]),
                     {stop, Error, State}
@@ -1692,30 +1640,6 @@ set_vbuckets(Bucket, ToSet) ->
                     {set_vbuckets, ToSet}, ?TIMEOUT_VERY_HEAVY)
     end.
 
--spec pause_bucket(ns_bucket:name()) -> ok | {error, any()}.
-pause_bucket(Bucket) ->
-    ok = gen_server:call(server(Bucket), prepare_pause_bucket,
-                         ?TIMEOUT_VERY_HEAVY),
-    Rv = perform_very_long_call(
-           fun(Sock) ->
-                   Reply = mc_client_binary:pause_bucket(Sock, Bucket),
-                   {reply, Reply}
-           end
-          ),
-    case Rv of
-        ok ->
-            gen_server:call(server(Bucket), complete_pause_bucket,
-                            ?TIMEOUT_VERY_HEAVY);
-        Error ->
-            ?log_error("Pausing bucket ~p failed: ~p", [Bucket, Error]),
-            failure
-    end.
-
--spec unpause_bucket(ns_bucket:name()) -> ok | {error, any()}.
-unpause_bucket(Bucket) ->
-    gen_server:call(server(Bucket), {unpause_bucket, Bucket},
-                    ?TIMEOUT_VERY_HEAVY).
-
 fetch_stats(Sock, Key) ->
     mc_binary:quick_stats(Sock, Key, fun mc_binary:quick_stats_append/3, []).
 
@@ -1863,13 +1787,8 @@ ensure_bucket(Sock, Bucket, Snapshot, BucketSelected, JWT, BucketUUID) ->
             {error, {bucket_create_error,
                      {memcached_error, key_eexists, not_used}}};
         false ->
-            case get_bucket_state(Bucket) of
-                {ok, <<"paused">>} ->
-                    {error, bucket_paused};
-                _ ->
-                    ensure_bucket_inner(Sock, Bucket, Snapshot, BucketSelected,
-                                        JWT, BucketUUID)
-            end
+            ensure_bucket_inner(Sock, Bucket, Snapshot, BucketSelected,
+                                JWT, BucketUUID)
     end.
 
 ensure_bucket_inner(Sock, Bucket, Snapshot, BucketSelected, JWT, BucketUUID) ->
@@ -2534,10 +2453,6 @@ get_bucket_stats(RootKey, StatKey, SubKey) ->
 
 get_all_buckets_details() ->
     get_bucket_stats(<<"bucket_details">>, <<"bucket details">>, <<"buckets">>).
-
-get_bucket_state(Bucket) ->
-    get_bucket_stats(list_to_binary("bucket_details " ++ Bucket),
-                     list_to_binary(Bucket), <<"state">>).
 
 -spec get_failover_log(ns_bucket:name(), vbucket_id()) ->
           [{integer(), integer()}] | mc_error().
