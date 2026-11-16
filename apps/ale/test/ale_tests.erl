@@ -293,7 +293,11 @@ restart_sink_test_() ->
     Tests = [{"a restarted sink is still logged to",
               assert_restarted_sink_logged_to},
              {"a sink that fails to start again is still reported on",
-              assert_failed_restart_reported}],
+              assert_failed_restart_reported},
+             {"a sink that fails to start again, with its DEKs unknown, "
+              "blocks every drop", assert_failed_restart_unknown_deks},
+             {"a sink restarted with other meta is logged to as it says",
+              assert_restarted_sink_meta_used}],
     {foreach, fun start_ale_peer/0, fun stop_ale_peer/1,
      [fun (Peer) ->
               {Title, fun () -> on_peer(Peer, Fun, [], 4000) end}
@@ -323,23 +327,387 @@ assert_failed_restart_reported() ->
     %% which is the output of the tests
     ok = logger:remove_handler(default),
     ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    New = [{fail_start_if, good_fails, {in_use, [new_dek]}}],
     persistent_term:put(good_fails, true),
-    ?assertMatch({error, _},
-                 ale:restart_sink(good, ale_test_sink,
-                                  [{fail_start_if, good_fails,
-                                    {in_use, [new_dek]}}])),
+    ?assertMatch({error, _}, ale:restart_sink(good, ale_test_sink, New)),
     ?assertEqual([], sink_names()),
     ?assertEqual({ok, [good_dek]}, ale:get_all_used_deks()),
+    %% but nothing can re-encrypt them
+    ?assertEqual({error, [{good, {error, not_running}}]},
+                 ale:drop_log_deks([good_dek], 1024, 2000)),
+    ?assertEqual({error, [{good, {error, not_running}}]},
+                 ale:drop_log_deks([other_dek, good_dek], 1024, 2000)),
+    %% nor need they be, for DEKs that they didn't use
+    ?assertEqual(ok, ale:drop_log_deks([other_dek], 1024, 2000)),
 
     persistent_term:put(good_fails, false),
-    ok = ale:restart_sink(good, ale_test_sink, [{in_use, [new_dek]}]),
+    ?assertEqual(ok, ale:restart_sink(good, ale_test_sink, New)),
     ?assertEqual({ok, [new_dek]}, ale:get_all_used_deks()),
+    ?assertEqual(ok, ale:drop_log_deks([good_dek], 1024, 2000)),
     ok.
+
+%% bad dies when asked, before it is stopped, which DEKs its files use, and
+%% then fails to start again. Its files may then use any DEKs, so dropping any
+%% fails, as nothing can re-encrypt them.
+assert_failed_restart_unknown_deks() ->
+    %% keep the reports of bad dying and failing to start off the console of
+    %% the peer, which is the output of the tests
+    ok = logger:remove_handler(default),
+    Bad = [{fail_start_if, bad_fails, die}],
+    ok = ale:start_sink(bad, ale_test_sink, Bad),
+    persistent_term:put(bad_fails, true),
+    ?assertMatch({error, _}, ale:restart_sink(bad, ale_test_sink, Bad)),
+    ?assertEqual([], sink_names()),
+    ?assertMatch({error, [{bad, {error, {sink_failed, died_on_call}}}]},
+                 ale:get_all_used_deks()),
+    ?assertEqual({error, [{bad, {error, not_running}}]},
+                 ale:drop_log_deks([other_dek], 1024, 2000)),
+    ok.
+
+%% The loggers that log to a sink are compiled with its meta, which decides,
+%% for one, whether they cast to it or call it. So a sink restarted with a
+%% module whose meta differs has them compiled again.
+assert_restarted_sink_meta_used() ->
+    Ale = whereis(ale),
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, good),
+    ?assertEqual(ok, ale:restart_sink(good, ale_test_sync_sink,
+                                      [{in_use, [good_dek]}])),
+    ?assertEqual(ok, ale:error(test_logger, "logged after the restart")),
+    %% so that a cast, were the logger still compiled to cast, has arrived
+    ?assertEqual(ok, ale:sync(test_logger)),
+    ?assertEqual({1, 0}, {sink_count(good, logs), sink_count(good, cast_logs)}),
+    assert_ale_intact(Ale).
+
+%% How many times sink Name has counted Key; see ale_test_sync_sink.
+sink_count(Name, Key) ->
+    {dictionary, Dict} =
+        process_info(whereis(ale_utils:sink_id(Name)), dictionary),
+    proplists:get_value(Key, Dict, 0).
 
 logger_sink_names(Logger) ->
     Loggers = proplists:get_value(loggers, ale:capture_logging_diagnostics()),
     Sinks = proplists:get_value(sinks, proplists:get_value(Logger, Loggers)),
     lists:sort([Name || {Name, _LogLevel} <- Sinks]).
+
+%% The sinks that Logger is compiled to log to, as those that syncing it syncs,
+%% whereas logger_sink_names/1 gives those that it should log to.
+synced_sink_names(Logger) ->
+    Before = sync_counts(),
+    ok = ale:sync(Logger),
+    lists:sort([Name || {Name, Syncs} <- sync_counts(),
+                        Syncs > proplists:get_value(Name, Before, 0)]).
+
+sync_counts() ->
+    [{Name, proplists:get_value(syncs, Dict, 0)} ||
+        Name <- sink_names(),
+        {dictionary, Dict} <-
+            [process_info(whereis(ale_utils:sink_id(Name)), dictionary)]].
+
+%% ale_sup is one_for_all, so when any of its children dies, ale and every
+%% sink are started afresh. ale has to start again the sinks and loggers it
+%% had: nothing else would, so nothing would be logged any more, and
+%% get_all_used_deks/0 would say that no DEKs are in use by files that still
+%% use them. Each test runs on a peer node of its own, since it restarts
+%% ale_sup.
+restore_test_() ->
+    Tests = [{"sinks and loggers are restored after a restart",
+              assert_config_restored},
+             {"a sink that fails to start again is retried",
+              assert_failed_restore_retried},
+             {"a retry compiles each logger of the sinks it starts once",
+              assert_retry_compiles_loggers_once},
+             {"a sink that start_sink fails to start is not wanted",
+              assert_failed_start_not_wanted},
+             {"a sink that restart_sink fails to start is not wanted",
+              assert_failed_restart_not_wanted},
+             {"a sink that restart_sink stops, and fails to start, is "
+              "tried again as it was", assert_stopped_sink_retried},
+             {"loggers are restored after ale dies while restoring them",
+              assert_restored_after_failed_init},
+             {"a failed sink that is restarted is logged to again",
+              assert_failed_sink_restarted}],
+    {foreach, fun start_ale_peer/0, fun stop_ale_peer/1,
+     [fun (Peer) ->
+              {Title, fun () -> on_peer(Peer, Fun, [], 4000) end}
+      end || {Title, Fun} <- Tests]}.
+
+assert_config_restored() ->
+    Dir = make_temp_dir(),
+    try
+        Log = filename:join(Dir, "test.log"),
+        ok = ale:start_sink(disk, ale_disk_sink, [Log, []]),
+        ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+        ok = ale:start_logger(test_logger, info),
+        ok = ale:add_sink(test_logger, disk),
+        ok = ale:add_sink(test_logger, good, warn),
+        %% a logger that init/1 starts afresh
+        ok = ale:add_sink(?ERROR_LOGGER, good),
+        ok = ale:set_loglevel(?ERROR_LOGGER, warn),
+        Before = sorted_diagnostics(),
+
+        restart_ale(),
+
+        ?assertEqual(Before, sorted_diagnostics()),
+        ?assertEqual({ok, [good_dek]}, ale:get_all_used_deks()),
+        ale:info(test_logger, "logged after the restart"),
+        ok = ale:sync_sink(disk),
+        {ok, Contents} = file:read_file(Log),
+        ?assertNotEqual(nomatch,
+                        binary:match(Contents, <<"logged after the restart">>)),
+        ok
+    after
+        file:del_dir_r(Dir)
+    end.
+
+assert_failed_restore_retried() ->
+    %% keep the reports of flaky failing to start off the console of the peer,
+    %% which is the output of the tests
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    ok = ale:start_sink(flaky, ale_test_sink,
+                        [{fail_start_if, flaky_fails, {in_use, [flaky_dek]}}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, good),
+    ok = ale:add_sink(test_logger, flaky),
+    persistent_term:put(flaky_fails, true),
+
+    restart_ale(),
+
+    Ale = whereis(ale),
+    ?assertEqual([good], sink_names()),
+    %% flaky's files may use DEKs that nothing else knows about
+    ?assertEqual({error, [{flaky, {error, not_running}}]},
+                 ale:get_all_used_deks()),
+    ?assertEqual({error, [{flaky, {error, not_running}}]},
+                 ale:drop_log_deks([good_dek], 1024, 2000)),
+    ?assertEqual([flaky, good], logger_sink_names(test_logger)),
+    ?assertEqual([good], synced_sink_names(test_logger)),
+    %% compiles test_logger again, as any call might
+    ?assertEqual(ok, ale:set_loglevel(test_logger, debug)),
+    ?assertEqual([good], synced_sink_names(test_logger)),
+    ?assertEqual(Ale, whereis(ale)),
+
+    persistent_term:put(flaky_fails, false),
+    %% rather than wait for ale's next try
+    Ale ! retry_sink_starts,
+    ?assertEqual({ok, [flaky_dek, good_dek]}, ale:get_all_used_deks()),
+    ?assertEqual([flaky, good], sink_names()),
+    ?assertEqual([flaky, good], synced_sink_names(test_logger)),
+    ?assertEqual(Ale, whereis(ale)),
+    ok.
+
+%% ale can't answer anybody while it compiles a logger, which can take a good
+%% part of a second. So when a retry starts several sinks that a logger lists,
+%% it compiles the logger once they are all running, rather than as each of
+%% them starts; and it leaves alone the loggers that list none of them.
+assert_retry_compiles_loggers_once() ->
+    ok = logger:remove_handler(default),
+    Flaky = fun (Dek) -> [{fail_start_if, flaky_fails, {in_use, [Dek]}}] end,
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    ok = ale:start_sink(flaky1, ale_test_sink, Flaky(flaky1_dek)),
+    ok = ale:start_sink(flaky2, ale_test_sink, Flaky(flaky2_dek)),
+    ok = ale:start_logger(test_logger),
+    [ok = ale:add_sink(test_logger, Sink) || Sink <- [good, flaky1, flaky2]],
+    ok = ale:start_logger(other_logger),
+    ok = ale:add_sink(other_logger, good),
+    persistent_term:put(flaky_fails, true),
+
+    restart_ale(),
+
+    ?assertEqual([good], sink_names()),
+    persistent_term:put(flaky_fails, false),
+    ?assertEqual([test_logger],
+                 loggers_compiled(fun () ->
+                                          whereis(ale) ! retry_sink_starts
+                                  end)),
+    ?assertEqual([flaky1, flaky2, good], sink_names()),
+    ?assertEqual([flaky1, flaky2, good], synced_sink_names(test_logger)),
+    ?assertEqual([good], synced_sink_names(other_logger)),
+    ok.
+
+%% Runs Fun, and returns, sorted, the name of each logger that ale compiles
+%% until it has done what Fun asked of it, as many times as it compiles it.
+loggers_compiled(Fun) ->
+    Ale = whereis(ale),
+    MFA = {ale_codegen, load_logger, 4},
+    1 = erlang:trace_pattern(MFA, true, [global]),
+    1 = erlang:trace(Ale, true, [call, {tracer, self()}]),
+    try
+        Fun(),
+        _ = sys:get_state(Ale),
+        Ref = erlang:trace_delivered(Ale),
+        receive {trace_delivered, Ale, Ref} -> ok end,
+        lists:sort(collect_loggers_compiled())
+    after
+        erlang:trace(Ale, false, [call]),
+        erlang:trace_pattern(MFA, false, [global])
+    end.
+
+collect_loggers_compiled() ->
+    receive
+        {trace, _Pid, call, {ale_codegen, load_logger, [Name | _]}} ->
+            [Name | collect_loggers_compiled()]
+    after 0 ->
+            []
+    end.
+
+%% start_sink/3 and restart_sink/3 leave it to their caller to try again. If
+%% ale did too, and got there first, a caller of start_sink/3 would fail with
+%% duplicate_sink from then on.
+assert_failed_start_not_wanted() ->
+    assert_failed_start_not_wanted(start_sink).
+
+assert_failed_restart_not_wanted() ->
+    assert_failed_start_not_wanted(restart_sink).
+
+assert_failed_start_not_wanted(Start) ->
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    Late = [{fail_start_if, late_fails, {in_use, [late_dek]}}],
+    persistent_term:put(late_fails, true),
+    ?assertMatch({error, _}, ale:Start(late, ale_test_sink, Late)),
+    ?assertEqual({ok, [good_dek]}, ale:get_all_used_deks()),
+    ?assertEqual(ok, ale:drop_log_deks([good_dek], 1024, 2000)),
+
+    persistent_term:put(late_fails, false),
+    whereis(ale) ! retry_sink_starts,
+    ?assertEqual([good], sink_names()),
+    restart_ale(),
+    ?assertEqual([good], sink_names()),
+
+    ?assertEqual(ok, ale:Start(late, ale_test_sink, Late)),
+    ?assertEqual({ok, [good_dek, late_dek]}, ale:get_all_used_deks()),
+    %% and now that it has started, it is started again after a restart
+    restart_ale(),
+    ?assertEqual([good, late], sink_names()),
+    ok.
+
+%% A sink that was running until restart_sink/3 stopped it is still wanted as
+%% it was, with the args it was running with, not those it failed to start
+%% with. The loggers that list it go on listing it, and leave it out until it
+%% is running again, rather than crash ale when they are compiled.
+assert_stopped_sink_retried() ->
+    ok = logger:remove_handler(default),
+    Old = [{fail_start_if, good_fails, {in_use, [old_dek]}}],
+    New = [{fail_start_if, good_fails, {in_use, [new_dek]}}],
+    ok = ale:start_sink(good, ale_test_sink, Old),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, good),
+    Ale = whereis(ale),
+    persistent_term:put(good_fails, true),
+    ?assertMatch({error, _}, ale:restart_sink(good, ale_test_sink, New)),
+    %% compiles test_logger again
+    ?assertEqual(ok, ale:set_loglevel(test_logger, debug)),
+    ?assertEqual([good], logger_sink_names(test_logger)),
+    ?assertEqual([], synced_sink_names(test_logger)),
+    ?assertEqual(Ale, whereis(ale)),
+    %% what its files used when it was stopped
+    ?assertEqual({ok, [old_dek]}, ale:get_all_used_deks()),
+
+    %% and after a restart, that is lost, but it is still wanted as it was
+    restart_ale(),
+    ?assertEqual([], sink_names()),
+    ?assertEqual([good], logger_sink_names(test_logger)),
+    ?assertEqual({error, [{good, {error, not_running}}]},
+                 ale:get_all_used_deks()),
+
+    persistent_term:put(good_fails, false),
+    %% rather than wait for ale's next try
+    whereis(ale) ! retry_sink_starts,
+    ?assertEqual([good], sink_names()),
+    ?assertEqual({ok, [old_dek]}, ale:get_all_used_deks()),
+    ?assertEqual([good], synced_sink_names(test_logger)),
+
+    %% the caller trying again is fine, now that ale has
+    ?assertEqual(ok, ale:restart_sink(good, ale_test_sink, New)),
+    ?assertEqual({ok, [new_dek]}, ale:get_all_used_deks()),
+    ?assertEqual([good], synced_sink_names(test_logger)),
+    ok.
+
+%% init/1 starts ?ERROR_LOGGER afresh, with no sinks, before it puts back the
+%% sinks the logger had. Should ale die in between, as here, where the sink
+%% kills it while it is being started again, the next init/1 must still find
+%% the logger as it was.
+assert_restored_after_failed_init() ->
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(killer, ale_test_sink,
+                        [{kill_ale_if, kill_ale, {in_use, [killer_dek]}}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, killer),
+    ok = ale:add_sink(?ERROR_LOGGER, killer),
+    Before = sorted_diagnostics(),
+    persistent_term:put(kill_ale, true),
+
+    exit(whereis(ale), kill),
+    %% the ale that ale_sup starts next is killed in init/1, and the one after
+    %% that isn't
+    ?assert(wait_until(fun () -> not persistent_term:get(kill_ale) end, 20)),
+    ?assert(wait_until(fun () ->
+                               try sys:get_state(ale) of
+                                   _ ->
+                                       true
+                               catch
+                                   exit:_ ->
+                                       false
+                               end
+                       end, 20)),
+
+    ?assertEqual(Before, sorted_diagnostics()),
+    ?assertEqual([killer], synced_sink_names(?ERROR_LOGGER)),
+    ?assertEqual([killer], synced_sink_names(test_logger)),
+    ok.
+
+%% Unlike a sink that is running, one that failed to start is left out of the
+%% loggers that log to it, which have to be compiled again once it is running.
+assert_failed_sink_restarted() ->
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(flaky, ale_test_sink,
+                        [{fail_start_if, flaky_fails, {in_use, [flaky_dek]}}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, flaky),
+    persistent_term:put(flaky_fails, true),
+
+    restart_ale(),
+
+    ?assertEqual([], synced_sink_names(test_logger)),
+    persistent_term:put(flaky_fails, false),
+    ?assertEqual(ok, ale:restart_sink(flaky, ale_test_sink,
+                                      [{in_use, [flaky_dek]}])),
+    ?assertEqual([flaky], synced_sink_names(test_logger)),
+    ?assertEqual({ok, [flaky_dek]}, ale:get_all_used_deks()),
+    ok.
+
+%% Kills ale, which makes ale_sup restart all of its children, and waits for
+%% the new ale to start.
+restart_ale() ->
+    OldPid = whereis(ale),
+    exit(OldPid, kill),
+    ?assert(wait_until(fun () -> is_pid(whereis(ale)) andalso
+                                     whereis(ale) =/= OldPid end, 20)),
+    %% returns once the new ale's init/1 has
+    _ = sys:get_state(ale),
+    ok.
+
+%% ale:capture_logging_diagnostics/0, in an order that doesn't depend on that
+%% of ale's dicts.
+sorted_diagnostics() ->
+    [{sinks, Sinks}, {loggers, Loggers}] = ale:capture_logging_diagnostics(),
+    [{sinks, lists:sort(Sinks)},
+     {loggers,
+      lists:sort([{Name, lists:keyreplace(sinks, 1, Props,
+                                          {sinks, lists:sort(LoggerSinks)})}
+                  || {Name, Props} <- Loggers,
+                     {sinks, LoggerSinks} <- [lists:keyfind(sinks, 1,
+                                                            Props)]])}].
+
+make_temp_dir() ->
+    Dir = filename:join(os:getenv("TMPDIR", "/tmp"),
+                        "ale_tests_" ++ os:getpid() ++ "_" ++
+                            integer_to_list(erlang:unique_integer([positive]))),
+    ok = filelib:ensure_path(Dir),
+    Dir.
 
 %% Runs ?MODULE:Fun(Args...) on Peer, failing the test unless it returns ok.
 on_peer(Peer, Fun, Args, Timeout) ->

@@ -12,6 +12,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0,
+         create_config_table/0,
          start_sink/3, restart_sink/3,
          start_logger/1, start_logger/2, start_logger/3,
          stop_logger/1,
@@ -70,12 +71,24 @@
 %% handle_info/2.
 -define(HANDLER_PERIODIC_CHECK_INTERVAL, 10000).
 
+%% The sinks and loggers we have been asked for; see create_config_table/0.
+-define(CONFIG_TABLE, ale_config).
+
+%% How often we try again to start the sinks that were running, and then failed
+%% to start again, after ale_sup restarted us or from restart_sink/3; see
+%% get_failed_sinks/1.
+-define(SINK_START_RETRY_INTERVAL, 60000).
+
+%% sinks holds the sinks that are running; ?CONFIG_TABLE also has those of
+%% get_failed_sinks/1.
 -record(state, {compile_frozen = false :: boolean(),
                 sinks                  :: dict:dict(),
                 loggers                :: dict:dict(),
                 historical_deks        :: dict:dict(),
                 drop_deks_ref          :: undefined | {pid(), reference()},
                 periodic_handler_check_timer = undefined
+                    :: undefined | reference(),
+                sink_start_retry_timer = undefined
                     :: undefined | reference()}).
 
 -record(logger, {name      :: atom(),
@@ -91,6 +104,18 @@
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
+%% Creates the table that keeps the sinks and loggers we have been asked for,
+%% as {{sink, Name}, Module, Args, Meta} and {{logger, Name}, #logger{}}. It
+%% is created by ale_sup, and so belongs to it, so that it outlives us: ale_sup
+%% is one_for_all, so when any of its children dies, we and every sink are
+%% started afresh, and nothing but init/1, from this table, would ever start
+%% the sinks and loggers again. Until it did, nothing would be logged, and
+%% get_all_used_deks/0 would say that no DEKs are in use by files that still
+%% use them, so they'd be dropped, leaving the files unreadable.
+create_config_table() ->
+    ?CONFIG_TABLE = ets:new(?CONFIG_TABLE, [named_table, public, set]),
+    ok.
+
 start_sink(Name, Module, Args) ->
     gen_server:call(?MODULE, {start_sink, Name, Module:meta(), Module, Args}, infinity).
 
@@ -100,6 +125,24 @@ start_sink(Name, Module, Args) ->
 %% it in between, and the loggers that log to it go on doing so once it is
 %% running again: they call it by its registered name, which the new sink
 %% takes.
+%%
+%% If the sink fails to start, the error is returned, and we don't try it again
+%% with Module and Args: those are only kept once the sink has started with
+%% them. But if it was running, it is still wanted as it was: it is tried
+%% again, with the Module and Args it was running with, every
+%% ?SINK_START_RETRY_INTERVAL, and whenever we are restarted. Until a sink of
+%% that name is running:
+%% - the loggers that log to it still list it, but leave it out when they are
+%%   next compiled;
+%% - get_all_used_deks/0 reports the DEKs that its files used when it was
+%%   stopped;
+%% - drop_log_deks/3 still re-encrypts the files of the running sinks, but
+%%   returns an error with {Name, {error, not_running}} in it if this sink's
+%%   files used any of the DEKs being dropped when it was stopped, or if it
+%%   couldn't tell which they used, as nothing can re-encrypt them.
+%%
+%% Calling it again, say once the caller is restarted, is fine whether or not
+%% we have started the sink again in the meantime.
 restart_sink(Name, Module, Args) ->
     gen_server:call(?MODULE, {restart_sink, Name, Module:meta(), Module, Args},
                     infinity).
@@ -215,6 +258,65 @@ get_historical_deks(CurrLiveEcrSinks, #state{historical_deks = HistDeks}) ->
               {SinkName, InUseDeks}
       end, HistSinks -- CurrLiveEcrSinks).
 
+%% Returns the encryptable sinks that aren't running and whose files' DEKs we
+%% have no record of: those that were running when ale_sup restarted us, and
+%% have failed to start again since.
+%%
+%% Only a running sink can say which DEKs its files use. All we otherwise know
+%% is what a sink said when we stopped it (see get_historical_deks/2). That
+%% covers a sink that restart_sink/3 stopped, and then failed to start, but not
+%% these sinks: we didn't stop them, they died along with us, and in any case
+%% historical_deks died with us too. For example, a disk sink dies, which makes
+%% ale_sup restart us and every other sink, and then can't be started again,
+%% say because its log directory can't be written to just then. The files it
+%% was writing until then are still on disk, encrypted with DEKs that we can't
+%% list.
+%%
+%% If do_get_all_used_deks/1 left such a sink out, the DEKs that only its files
+%% use would look unused, and be dropped, leaving the files unreadable. So it
+%% fails instead, until the sink is running, which we go on trying to make it.
+get_sink_names_with_unknown_deks(#state{historical_deks = HistDeks} = State) ->
+    [Name || {Name, Meta, _Module, _Args} <- get_failed_sinks(State),
+             proplists:get_bool(encryption_supported, Meta),
+             not dict:is_key(Name, HistDeks)].
+
+%% Returns the encryptable sinks that aren't running, but whose files on disk
+%% use, or may use, any of DekIds: those of get_sink_names_with_unknown_deks/1,
+%% and those that restart_sink/3 stopped, and then failed to start, unless we
+%% know that their files used none of DekIds when they were stopped. Those
+%% can't have come to use any of them since: nothing writes to a sink's files
+%% while it isn't running.
+get_not_running_sink_names_using(DekIds,
+                                 #state{historical_deks = HistDeks} = State) ->
+    Stopped = [Name || {Name, InUseDeks} <- dict:to_list(HistDeks),
+                       may_use_any(InUseDeks, DekIds)],
+    lists:usort(Stopped ++ get_sink_names_with_unknown_deks(State)).
+
+%% Whether files that a sink being stopped said use InUseDeks, as
+%% maybe_add_historical_deks/3 got it, may use any of DekIds.
+may_use_any({ok, InUseDeks}, DekIds) ->
+    lists:any(fun (DekId) -> lists:member(DekId, InUseDeks) end, DekIds);
+may_use_any({error, _}, _DekIds) ->
+    true.
+
+%% Returns {Name, Meta, Module, Args} for each sink we have been asked for.
+get_wanted_sinks() ->
+    [{Name, Meta, Module, Args} ||
+        {{sink, Name}, Module, Args, Meta}
+            <- ets:match_object(?CONFIG_TABLE, {{sink, '_'}, '_', '_', '_'})].
+
+%% Like get_wanted_sinks/0, for the sinks that aren't running. They were
+%% running, and then failed to start again, either after ale_sup restarted us
+%% (see restore_config/2) or from restart_sink/3. We go on trying to start
+%% them, as they were, every ?SINK_START_RETRY_INTERVAL.
+get_failed_sinks(#state{sinks=Sinks}) ->
+    [Sink || {Name, _Meta, _Module, _Args} = Sink <- get_wanted_sinks(),
+             not dict:is_key(Name, Sinks)].
+
+is_failed_sink(Name, #state{sinks=Sinks}) ->
+    ets:member(?CONFIG_TABLE, {sink, Name}) andalso
+        not dict:is_key(Name, Sinks).
+
 do_set_log_deks_snapshot(LogsDS, State) ->
     set_global_log_deks_snapshot(LogsDS),
     EncryptableSinks = get_encryptable_sink_names(State),
@@ -253,8 +355,15 @@ try_drop_deks_work(_Work, From, State) ->
     gen_server:reply(From, {error, retry}),
     State.
 
+%% An encryptable sink that isn't running, and whose files may use any of the
+%% DEKs being dropped, gets {error, not_running}, so we return an error even
+%% once the running sinks have re-encrypted their files: only a running sink
+%% can re-encrypt its files. One whose files we know use none of them has
+%% nothing to re-encrypt, so is left out: see
+%% get_not_running_sink_names_using/2.
 do_drop_log_deks(DekIdsToDrop, WorkSzThresh, From, State) ->
     EncryptableSinks = get_encryptable_sink_names(State),
+    NotRunningSinks = get_not_running_sink_names_using(DekIdsToDrop, State),
 
     CallDropSink =
         fun(SinkName) ->
@@ -295,7 +404,9 @@ do_drop_log_deks(DekIdsToDrop, WorkSzThresh, From, State) ->
                     lists:map(
                       fun(SinkName) ->
                               {SinkName, DropDek(SinkName, 0, 0, start)}
-                      end, EncryptableSinks),
+                      end, EncryptableSinks) ++
+                    [{SinkName, {error, not_running}} ||
+                        SinkName <- NotRunningSinks],
 
                 Errors = [Result || {_Sink, R} = Result <- RVs, R =/= ok],
                 case Errors of
@@ -308,8 +419,9 @@ do_drop_log_deks(DekIdsToDrop, WorkSzThresh, From, State) ->
 
     try_drop_deks_work(Work, From, State).
 
-%% Fails if any sink, running or stopped, can't tell which DEKs its files use,
-%% rather than leave out DEKs that may still be in use.
+%% Fails if any sink, running, stopped, or failed to start again after a
+%% restart, can't tell which DEKs its files use, rather than leave out DEKs
+%% that may still be in use.
 do_get_all_used_deks(State) ->
     EncryptableSinks = get_encryptable_sink_names(State),
     RVs =
@@ -318,7 +430,9 @@ do_get_all_used_deks(State) ->
                   {SinkName,
                    try_call_disk_sink(SinkName, get_in_use_deks, infinity)}
           end, EncryptableSinks) ++
-        get_historical_deks(EncryptableSinks, State),
+        get_historical_deks(EncryptableSinks, State) ++
+        [{SinkName, {error, not_running}} ||
+            SinkName <- get_sink_names_with_unknown_deks(State)],
 
     case [Failure || {_Sink, {error, _}} = Failure <- RVs] of
         [] ->
@@ -573,18 +687,16 @@ log(#{level:=Level, msg:=Msg, meta:=Meta}, #{id:=Logger}) ->
 %%% Callbacks for gen_server
 %%%-----------------------------------------------------------------
 init([]) ->
+    %% what we had been asked for, if ale_sup has restarted us
+    Config = ets:tab2list(?CONFIG_TABLE),
+
     State = #state{sinks=dict:new(),
                    loggers=dict:new(),
                    historical_deks=dict:new(),
                    drop_deks_ref=undefined},
 
-    {ok, State1} = do_start_logger(?ERROR_LOGGER, ?DEFAULT_LOGLEVEL,
-                                   ?DEFAULT_FORMATTER, State),
-    {ok, State2} = do_start_logger(?ALE_LOGGER, ?DEFAULT_LOGLEVEL,
-                                   ?DEFAULT_FORMATTER, State1),
-    {ok, State3} = do_start_logger(?TRACE_LOGGER,
-                                   ?DEFAULT_LOGLEVEL,
-                                   ?DEFAULT_FORMATTER, State2),
+    State3 = lists:foldl(fun start_default_logger/2, State,
+                         [?ERROR_LOGGER, ?ALE_LOGGER, ?TRACE_LOGGER]),
 
     lists:foreach(fun remove_handler_in_init/1, [?ERROR_LOGGER, ?TRACE_LOGGER]),
 
@@ -600,10 +712,14 @@ init([]) ->
                                 default_encr_disabled_cbs())
     end,
 
+    %% once the sinks can encrypt, and before our handlers pass on events
+    State4 = restore_config(Config, State3),
+
     ok = set_error_logger_handler(),
     ok = set_noisy_progress_reports_handler(),
-    {ok, State3#state{periodic_handler_check_timer =
-                          schedule_periodic_handler_check()}}.
+    {ok, maybe_schedule_sink_start_retry(
+           State4#state{periodic_handler_check_timer =
+                            schedule_periodic_handler_check()})}.
 
 default_encr_disabled_cbs() ->
     #{create_no_deks_snapshot =>
@@ -656,7 +772,7 @@ handle_call({start_sink, Name, SinkMeta, Module, Args}, _From, State) ->
 
 handle_call({restart_sink, Name, SinkMeta, Module, Args}, _From, State) ->
     {RV, NewState} = do_restart_sink(Name, SinkMeta, Module, Args, State),
-    {reply, RV, NewState};
+    {reply, RV, maybe_schedule_sink_start_retry(NewState)};
 
 handle_call({start_logger, Name, LogLevel, Formatter}, _From, State) ->
     RV = do_start_logger(Name, LogLevel, Formatter, State),
@@ -748,6 +864,14 @@ handle_info(periodic_check_logger_handlers,
     ok = ensure_logger_handlers(),
     {noreply, State#state{periodic_handler_check_timer =
     schedule_periodic_handler_check()}};
+%% Tries again to start the sinks that failed to start. As above, anybody can
+%% send us this message.
+handle_info(retry_sink_starts, #state{sink_start_retry_timer = TRef} = State) ->
+    cancel_timer(TRef, retry_sink_starts),
+    {NewState, Failed} = start_sinks(get_failed_sinks(State), State),
+    log_sink_start_failures(Failed),
+    {noreply, maybe_schedule_sink_start_retry(
+                NewState#state{sink_start_retry_timer = undefined})};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -794,7 +918,26 @@ handle_result(Result, OldState) ->
             {reply, Result, OldState}
     end.
 
-do_start_sink(Name, SinkMeta, Module, Args,
+%% The sink is wanted, that is, kept in ?CONFIG_TABLE to be started again
+%% after a restart, only once it starts. If it fails to, the table is left as
+%% it was, so we don't try it again, unless we were trying already (see
+%% get_failed_sinks/1): the caller does, and would get duplicate_sink if we
+%% got there first.
+do_start_sink(Name, SinkMeta, Module, Args, State) ->
+    do_start_sink(Name, SinkMeta, Module, Args, is_failed_sink(Name, State),
+                  State).
+
+%% RecompileLoggers is whether the loggers that list the sink are compiled
+%% again once it is running. They have to be if the sink had failed to start,
+%% that is, was one of get_failed_sinks/1, as they may then have been compiled
+%% to leave it out (see just_compile_logger/2); or, for do_restart_sink/5, if
+%% it was running with other meta than the new sink's, as they were compiled
+%% with that. Otherwise no logger lists it, or, for do_restart_sink/5, they
+%% are compiled to log to it already: it was running, with the same meta, and
+%% they call it by its registered name, which the new sink takes. start_sinks/2
+%% passes false, and compiles the loggers itself, once it has started all the
+%% sinks it was given.
+do_start_sink(Name, SinkMeta, Module, Args, RecompileLoggers,
               #state{sinks=Sinks,
                      historical_deks = HistoricalDeks} = State) ->
     case dict:find(Name, Sinks) of
@@ -807,12 +950,19 @@ do_start_sink(Name, SinkMeta, Module, Args,
             RV = ale_dynamic_sup:start_child(SinkId, Module, Args1),
             case RV of
                 {ok, _} ->
+                    true = ets:insert(?CONFIG_TABLE,
+                                      {{sink, Name}, Module, Args, SinkMeta}),
                     NewSinks = dict:store(Name, SinkMeta, Sinks),
                     UpdtHistDeks = dict:erase(Name, HistoricalDeks),
                     NewState =
                         State#state{sinks=NewSinks,
                                     historical_deks = UpdtHistDeks},
-                    {ok, NewState};
+                    case RecompileLoggers of
+                        true ->
+                            {ok, recompile_loggers_using([Name], NewState)};
+                        false ->
+                            {ok, NewState}
+                    end;
                 _Other ->
                     RV
             end
@@ -854,21 +1004,142 @@ do_stop_sink(Name, #state{sinks=Sinks} = State0) ->
               {ok, NewState}
       end).
 
-%% Returns {Reply, NewState}. If the sink was running, and fails to start
-%% again, it stays stopped.
-do_restart_sink(Name, SinkMeta, Module, Args, State) ->
+%% Returns {Reply, NewState}. See restart_sink/3.
+%%
+%% A sink that was running, and fails to start again, stays stopped, but keeps
+%% its entry in ?CONFIG_TABLE, as do_start_sink/6 only replaces it once the
+%% sink starts. So it is one of get_failed_sinks/1, and is tried again as it
+%% was.
+%%
+%% The loggers that list a sink that was running were compiled with its meta,
+%% which decides, for one, whether they cast to it or call it. So should the
+%% new sink's meta differ, say because Module does, they are compiled again
+%% once it is running, as they are for a sink that had failed to start.
+do_restart_sink(Name, SinkMeta, Module, Args,
+                #state{sinks=Sinks} = State) ->
+    %% before do_stop_sink/2 makes a running sink look like a failed one
+    RecompileLoggers =
+        case dict:find(Name, Sinks) of
+            {ok, OldMeta} ->
+                OldMeta =/= SinkMeta;
+            error ->
+                is_failed_sink(Name, State)
+        end,
     State1 = case do_stop_sink(Name, State) of
                  {ok, StoppedState} ->
                      StoppedState;
                  {error, unknown_sink} ->
                      State
              end,
-    case do_start_sink(Name, SinkMeta, Module, Args, State1) of
+    case do_start_sink(Name, SinkMeta, Module, Args, RecompileLoggers,
+                       State1) of
         {ok, NewState} ->
             {ok, NewState};
         Error ->
             {Error, State1}
     end.
+
+%% Starts each of Sinks, as listed by get_wanted_sinks/0. Returns the new state
+%% and {Name, Error} for each sink that failed to start.
+%%
+%% Sinks are wanted but not running: those of get_failed_sinks/1, or, from
+%% restore_config/2, all the sinks we had. So the loggers that list them have
+%% to be compiled again once they are running (see do_start_sink/6). Rather
+%% than compile a logger as each of its sinks starts, which could be once for
+%% each of Sinks, we compile it once, when all of Sinks that start are
+%% running. Compiling a logger can take a good part of a second, in which we
+%% can't answer anybody, and a logger often lists several sinks that fail to
+%% start together, say because their directory can't be written to.
+start_sinks(Sinks, State) ->
+    {State1, Started, Failed} =
+        lists:foldl(
+          fun ({Name, Meta, Module, Args},
+               {StateAcc, StartedAcc, FailedAcc}) ->
+                  case do_start_sink(Name, Meta, Module, Args, false,
+                                     StateAcc) of
+                      {ok, NewState} ->
+                          {NewState, [Name | StartedAcc], FailedAcc};
+                      Error ->
+                          {StateAcc, StartedAcc, [{Name, Error} | FailedAcc]}
+                  end
+          end, {State, [], []}, Sinks),
+    {recompile_loggers_using(Started, State1), Failed}.
+
+%% Compiles again, once each, the loggers that list any of SinkNames.
+recompile_loggers_using(SinkNames, #state{loggers=Loggers} = State) ->
+    dict:fold(
+      fun (_LoggerName, #logger{sinks=Sinks} = Logger, StateAcc) ->
+              case lists:any(fun (Name) -> dict:is_key(Name, Sinks) end,
+                             SinkNames) of
+                  true ->
+                      compile(StateAcc, Logger);
+                  false ->
+                      StateAcc
+              end
+      end, State, Loggers).
+
+%% Starts again the sinks and loggers in Config, which we had been asked for
+%% before ale_sup restarted us (see create_config_table/0).
+%%
+%% Whoever asked for these sinks was told that they had started, and has no
+%% reason to ask again. So a sink that fails to start here stays in
+%% ?CONFIG_TABLE, and is tried again every ?SINK_START_RETRY_INTERVAL until it
+%% starts (see get_failed_sinks/1). Until then, the loggers that list it leave
+%% it out, listing the DEKs in use fails, and dropping DEKs returns an error
+%% for it: see get_sink_names_with_unknown_deks/1.
+restore_config([], State) ->
+    State;
+restore_config(Config, State) ->
+    Sinks = [{Name, Meta, Module, Args} ||
+                {{sink, Name}, Module, Args, Meta} <- Config],
+    Loggers = [Logger || {{logger, _Name}, Logger} <- Config],
+    {State1, Failed} = start_sinks(Sinks, State),
+    %% these replace the loggers init/1 has just started
+    State2 = lists:foldl(fun (Logger, StateAcc) ->
+                                 compile(StateAcc, Logger)
+                         end, State1, Loggers),
+    %% only now that the loggers log to the sinks again
+    ale:warn(?ALE_LOGGER, "Restarted. Started again ~b of ~b sinks, and ~b "
+             "loggers.", [length(Sinks) - length(Failed), length(Sinks),
+                          length(Loggers)]),
+    log_sink_start_failures(Failed),
+    State2.
+
+log_sink_start_failures([]) ->
+    ok;
+log_sink_start_failures(Failed) ->
+    ale:error(?ALE_LOGGER, "Failed to start sinks: ~p. Will try again in ~bs. "
+              "Until then, they aren't logged to, and listing the DEKs in use "
+              "and dropping DEKs may fail.",
+              [Failed, ?SINK_START_RETRY_INTERVAL div 1000]).
+
+maybe_schedule_sink_start_retry(#state{sink_start_retry_timer = undefined} =
+                                    State) ->
+    case get_failed_sinks(State) of
+        [] ->
+            State;
+        _ ->
+            TRef = erlang:send_after(?SINK_START_RETRY_INTERVAL, self(),
+                                     retry_sink_starts),
+            State#state{sink_start_retry_timer = TRef}
+    end;
+maybe_schedule_sink_start_retry(State) ->
+    State.
+
+%% Starts one of the loggers that init/1 always starts, with no sinks.
+%%
+%% Unlike do_start_logger/4, it leaves ?CONFIG_TABLE alone. If ale_sup has
+%% restarted us, the table still has the logger as it was, with the sinks it
+%% had been given, for restore_config/2 to put back. Saving the logger here
+%% would replace that with a logger that has no sinks, and should we then die
+%% before restore_config/2 had put the old one back, the next init/1 would find
+%% only this one, and the logger would have lost its sinks for good. Nor is
+%% there any need to save it: we start it every time.
+start_default_logger(Name, State) ->
+    compile_unsaved(State, #logger{name=Name,
+                                   loglevel=?DEFAULT_LOGLEVEL,
+                                   sinks=dict:new(),
+                                   formatter=?DEFAULT_FORMATTER}).
 
 do_start_logger(Name, LogLevel, Formatter, State) ->
     case is_valid_loglevel(LogLevel) of
@@ -898,6 +1169,7 @@ do_stop_logger(Name, #state{loggers=Loggers} = State) ->
       fun (_Logger) ->
               NewLoggers = dict:erase(Name, Loggers),
               State1 = State#state{loggers=NewLoggers},
+              true = ets:delete(?CONFIG_TABLE, {logger, Name}),
               {ok, State1}
       end).
 
@@ -1138,9 +1410,16 @@ ensure_logger_handler(Logger) ->
             end
     end.
 
-compile(#state{compile_frozen = Frozen,
-               loggers=Loggers} = State,
-        #logger{name=LoggerName} = Logger) ->
+compile(State, #logger{name=LoggerName} = Logger) ->
+    NewState = compile_unsaved(State, Logger),
+    %% for init/1 to start it again after a restart
+    true = ets:insert(?CONFIG_TABLE, {{logger, LoggerName}, Logger}),
+    NewState.
+
+%% Like compile/2, but leaves ?CONFIG_TABLE alone: see start_default_logger/2.
+compile_unsaved(#state{compile_frozen = Frozen,
+                       loggers=Loggers} = State,
+                #logger{name=LoggerName} = Logger) ->
 
     case Frozen of
         false ->
@@ -1152,7 +1431,13 @@ compile(#state{compile_frozen = Frozen,
     NewLoggers = dict:store(LoggerName, Logger, Loggers),
     State#state{loggers=NewLoggers}.
 
-just_compile_logger(#state{sinks=SinkMetas} = _State,
+%% Leaves out the logger's sinks that aren't running: those of
+%% get_failed_sinks/1, which failed to start again, after a restart or from
+%% restart_sink/3. The logger still lists them, and is compiled again, to put
+%% them back, once they are running (see do_start_sink/6 and start_sinks/2).
+%% No other sink it lists can be not running: a sink is only added to a logger
+%% while it is running, and once it has started, it stays in ?CONFIG_TABLE.
+just_compile_logger(#state{sinks=SinkMetas} = State,
                     #logger{name=LoggerName,
                             loglevel=LogLevel,
                             formatter=Formatter,
@@ -1162,9 +1447,14 @@ just_compile_logger(#state{sinks=SinkMetas} = _State,
           fun (SinkName,
                #sink{name=SinkName, loglevel=SinkLogLevel},
                Acc) ->
-                  SinkId = ale_utils:sink_id(SinkName),
-                  {ok, SinkMeta} = dict:find(SinkName, SinkMetas),
-                  [{SinkName, SinkId, SinkLogLevel, SinkMeta} | Acc]
+                  case dict:find(SinkName, SinkMetas) of
+                      {ok, SinkMeta} ->
+                          SinkId = ale_utils:sink_id(SinkName),
+                          [{SinkName, SinkId, SinkLogLevel, SinkMeta} | Acc];
+                      error ->
+                          true = is_failed_sink(SinkName, State),
+                          Acc
+                  end
           end, [], Sinks),
 
     ok = ale_codegen:load_logger(LoggerName, LogLevel, Formatter, SinksList).

@@ -11,7 +11,10 @@
 %% ale_disk_sink, and answers the calls ale makes to such sinks either by
 %% saying its files use InUseDeks, or, given die, by dying. Given
 %% {fail_start_if, Key, Behaviour}, it fails to start while persistent_term
-%% Key is true, and otherwise behaves as Behaviour.
+%% Key is true, and otherwise behaves as Behaviour. Given
+%% {kill_ale_if, Key, Behaviour}, it kills ale, once, when started while Key is
+%% true, which is while ale waits for it to start. It counts how often it is
+%% synced, for ale_tests to tell which sinks a logger is compiled to log to.
 -module(ale_test_sink).
 
 -behaviour(gen_server).
@@ -35,6 +38,15 @@ init({fail_start_if, Key, Behaviour}) ->
         false ->
             init(Behaviour)
     end;
+init({kill_ale_if, Key, Behaviour}) ->
+    case persistent_term:get(Key, false) of
+        true ->
+            persistent_term:put(Key, false),
+            exit(whereis(ale), kill);
+        false ->
+            ok
+    end,
+    init(Behaviour);
 init(Behaviour) ->
     {ok, Behaviour}.
 
@@ -47,6 +59,12 @@ handle_call(notify_active_key_updt, _From, State) ->
 handle_call({drop_log_deks, _DekIds, _WorkSzThresh}, _From, State) ->
     {reply, {ok, 0}, State};
 handle_call(sync, _From, State) ->
+    put(syncs, case get(syncs) of
+                   undefined ->
+                       1;
+                   Syncs ->
+                       Syncs + 1
+               end),
     {reply, ok, State}.
 
 handle_cast({log, _Msg}, State) ->
