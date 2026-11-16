@@ -9,7 +9,9 @@
 
 %% A sink for ale_tests that supports encryption as far as ale can tell, like
 %% ale_disk_sink, and answers the calls ale makes to such sinks either by
-%% saying its files use InUseDeks, or, given die, by dying.
+%% saying its files use InUseDeks, or, given die, by dying. Given
+%% {fail_start_if, Key, Behaviour}, it fails to start while persistent_term
+%% Key is true, and otherwise behaves as Behaviour.
 -module(ale_test_sink).
 
 -behaviour(gen_server).
@@ -26,6 +28,13 @@ meta() ->
      {type, preformatted},
      {encryption_supported, true}].
 
+init({fail_start_if, Key, Behaviour}) ->
+    case persistent_term:get(Key, false) of
+        true ->
+            {stop, told_to_fail};
+        false ->
+            init(Behaviour)
+    end;
 init(Behaviour) ->
     {ok, Behaviour}.
 

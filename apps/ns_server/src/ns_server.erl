@@ -188,8 +188,8 @@ do_init_logging() ->
     ok = start_disk_sink(disk_json_rpc, ?JSON_RPC_LOG_FILENAME),
     ok = start_disk_sink(disk_tls_key_log, ?TLS_KEY_LOG_FILENAME),
 
-    ok = start_sink(ns_log, ns_log_sink, []),
-    ok = start_sink(cb_log_counter, cb_log_counter_sink, []),
+    ok = ale:restart_sink(ns_log, ns_log_sink, []),
+    ok = ale:restart_sink(cb_log_counter, cb_log_counter_sink, []),
 
     lists:foreach(
       fun (Logger) ->
@@ -257,7 +257,7 @@ do_init_logging() ->
 
     case misc:get_env_default(dont_suppress_stderr_logger, false) of
         true ->
-            ok = start_sink(stderr, ale_stderr_sink, []),
+            ok = ale:restart_sink(stderr, ale_stderr_sink, []),
             StderrLogLevel = get_loglevel(stderr),
 
             lists:foreach(
@@ -270,16 +270,12 @@ do_init_logging() ->
             ok
     end.
 
-start_sink(Name, Module, Args) ->
-    ale:stop_sink(Name),
-    ale:start_sink(Name, Module, Args).
-
 start_disk_sink(Name, FileName) ->
     {ok, Dir} = application:get_env(ns_server, error_logger_mf_dir),
     DiskSinkOpts = get_disk_sink_opts(Name),
 
     Path = filename:join(Dir, FileName),
-    start_sink(Name, ale_disk_sink, [Path, DiskSinkOpts]).
+    ale:restart_sink(Name, ale_disk_sink, [Path, DiskSinkOpts]).
 
 get_disk_sink_opts(Name) ->
   PerSinkOpts = misc:get_env_default(ns_server, list_to_atom("disk_sink_opts_" ++ atom_to_list(Name)), []),

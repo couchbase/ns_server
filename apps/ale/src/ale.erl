@@ -12,7 +12,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0,
-         start_sink/3, stop_sink/1,
+         start_sink/3, restart_sink/3,
          start_logger/1, start_logger/2, start_logger/3,
          stop_logger/1,
          add_sink/2, add_sink/3,
@@ -94,6 +94,16 @@ start_link() ->
 start_sink(Name, Module, Args) ->
     gen_server:call(?MODULE, {start_sink, Name, Module:meta(), Module, Args}, infinity).
 
+%% Stops sink Name, if it is running, and starts it again with Module and
+%% Args, in a single call. Unlike stopping it and starting it in separate
+%% calls, we never see it stopped, so nothing can compile a logger that lists
+%% it in between, and the loggers that log to it go on doing so once it is
+%% running again: they call it by its registered name, which the new sink
+%% takes.
+restart_sink(Name, Module, Args) ->
+    gen_server:call(?MODULE, {restart_sink, Name, Module:meta(), Module, Args},
+                    infinity).
+
 with_configuration_batching(Body) ->
     Old = freeze_compilations(),
     case Old of
@@ -111,9 +121,6 @@ freeze_compilations() ->
 
 thaw_compilations() ->
     ok = gen_server:call(?MODULE, thaw_compilations, infinity).
-
-stop_sink(Name) ->
-    gen_server:call(?MODULE, {stop_sink, Name}).
 
 start_logger(Name) ->
     start_logger(Name, ?DEFAULT_LOGLEVEL).
@@ -647,9 +654,9 @@ handle_call({start_sink, Name, SinkMeta, Module, Args}, _From, State) ->
     RV = do_start_sink(Name, SinkMeta, Module, Args, State),
     handle_result(RV, State);
 
-handle_call({stop_sink, Name}, _From, State) ->
-    RV = do_stop_sink(Name, State),
-    handle_result(RV, State);
+handle_call({restart_sink, Name, SinkMeta, Module, Args}, _From, State) ->
+    {RV, NewState} = do_restart_sink(Name, SinkMeta, Module, Args, State),
+    {reply, RV, NewState};
 
 handle_call({start_logger, Name, LogLevel, Formatter}, _From, State) ->
     RV = do_start_logger(Name, LogLevel, Formatter, State),
@@ -846,6 +853,22 @@ do_stop_sink(Name, #state{sinks=Sinks} = State0) ->
               NewState = State1#state{sinks=NewSinks},
               {ok, NewState}
       end).
+
+%% Returns {Reply, NewState}. If the sink was running, and fails to start
+%% again, it stays stopped.
+do_restart_sink(Name, SinkMeta, Module, Args, State) ->
+    State1 = case do_stop_sink(Name, State) of
+                 {ok, StoppedState} ->
+                     StoppedState;
+                 {error, unknown_sink} ->
+                     State
+             end,
+    case do_start_sink(Name, SinkMeta, Module, Args, State1) of
+        {ok, NewState} ->
+            {ok, NewState};
+        Error ->
+            {Error, State1}
+    end.
 
 do_start_logger(Name, LogLevel, Formatter, State) ->
     case is_valid_loglevel(LogLevel) of

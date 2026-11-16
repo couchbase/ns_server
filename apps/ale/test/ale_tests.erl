@@ -209,7 +209,7 @@ assert_log_failure_kept() ->
 sink_failure_test_() ->
     Tests = [{"get_all_used_deks with a failed sink",
               assert_used_deks_sink_failure},
-             {"stop_sink of a failed sink", assert_stop_failed_sink},
+             {"restart_sink of a failed sink", assert_restart_failed_sink},
              {"set_log_deks_snapshot with a failed sink",
               assert_set_deks_sink_failure},
              {"drop_log_deks with a failed sink",
@@ -231,17 +231,13 @@ assert_used_deks_sink_failure() ->
                  ale:get_all_used_deks()),
     assert_ale_intact(Ale).
 
-assert_stop_failed_sink() ->
+%% bad dies when asked, before it is stopped, which DEKs its files use
+assert_restart_failed_sink() ->
     Ale = start_test_sinks(),
-    ?assertEqual(ok, ale:stop_sink(bad)),
+    ?assertEqual(ok, ale:restart_sink(bad, ale_test_sink,
+                                      [{in_use, [bad_dek]}])),
     assert_ale_intact(Ale),
-    ?assertEqual([good], sink_names()),
-    %% which DEKs bad's files use is unknown, so nothing can be said to be
-    %% unused...
-    ?assertMatch({error, [{bad, {error, {sink_failed, died_on_call}}}]},
-                 ale:get_all_used_deks()),
-    %% ...until bad is back to say
-    ok = ale:start_sink(bad, ale_test_sink, [{in_use, [bad_dek]}]),
+    ?assertEqual([bad, good], sink_names()),
     ?assertEqual({ok, [bad_dek, good_dek]}, ale:get_all_used_deks()).
 
 assert_set_deks_sink_failure() ->
@@ -289,6 +285,61 @@ sink_names() ->
     lists:sort([Name || {Name, _Meta} <-
                             proplists:get_value(
                               sinks, ale:capture_logging_diagnostics())]).
+
+%% restart_sink/3 stops a sink and starts it again in one call, so that ale
+%% never sees it stopped. Each test runs on a peer node of its own, since a
+%% failure restarts ale_sup.
+restart_sink_test_() ->
+    Tests = [{"a restarted sink is still logged to",
+              assert_restarted_sink_logged_to},
+             {"a sink that fails to start again is still reported on",
+              assert_failed_restart_reported}],
+    {foreach, fun start_ale_peer/0, fun stop_ale_peer/1,
+     [fun (Peer) ->
+              {Title, fun () -> on_peer(Peer, Fun, [], 4000) end}
+      end || {Title, Fun} <- Tests]}.
+
+assert_restarted_sink_logged_to() ->
+    Ale = whereis(ale),
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, good),
+    SinkId = ale_utils:sink_id(good),
+    Pid = whereis(SinkId),
+    ?assertEqual(ok, ale:restart_sink(good, ale_test_sink,
+                                      [{in_use, [new_dek]}])),
+    ?assertNotEqual(Pid, whereis(SinkId)),
+    ?assertEqual({ok, [new_dek]}, ale:get_all_used_deks()),
+    ?assertEqual([good], logger_sink_names(test_logger)),
+    %% calls every sink test_logger is compiled to log to
+    ?assertEqual(ok, ale:sync(test_logger)),
+    %% compiles test_logger again
+    ?assertEqual(ok, ale:set_loglevel(test_logger, debug)),
+    assert_ale_intact(Ale).
+
+%% Its files may still use the DEKs they used when it was stopped.
+assert_failed_restart_reported() ->
+    %% keep the reports of good failing to start off the console of the peer,
+    %% which is the output of the tests
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    persistent_term:put(good_fails, true),
+    ?assertMatch({error, _},
+                 ale:restart_sink(good, ale_test_sink,
+                                  [{fail_start_if, good_fails,
+                                    {in_use, [new_dek]}}])),
+    ?assertEqual([], sink_names()),
+    ?assertEqual({ok, [good_dek]}, ale:get_all_used_deks()),
+
+    persistent_term:put(good_fails, false),
+    ok = ale:restart_sink(good, ale_test_sink, [{in_use, [new_dek]}]),
+    ?assertEqual({ok, [new_dek]}, ale:get_all_used_deks()),
+    ok.
+
+logger_sink_names(Logger) ->
+    Loggers = proplists:get_value(loggers, ale:capture_logging_diagnostics()),
+    Sinks = proplists:get_value(sinks, proplists:get_value(Logger, Loggers)),
+    lists:sort([Name || {Name, _LogLevel} <- Sinks]).
 
 %% Runs ?MODULE:Fun(Args...) on Peer, failing the test unless it returns ok.
 on_peer(Peer, Fun, Args, Timeout) ->
