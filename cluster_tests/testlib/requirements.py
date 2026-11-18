@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from copy import deepcopy
 from typing import Dict, List, Union
 
+import cluster_run_lib
 import testlib
 from testlib.cluster import Cluster, build_cluster, StartClusterError
 from testlib import get_succ
@@ -171,6 +172,15 @@ class ClusterRequirements:
             start_args.setdefault('env', {})
             start_args['env']['CB_CODE_COVERAGE_MODULES'] = cb_code_coverage
             start_args['env']['CB_CODE_COVERAGE_DIR'] = coverage_dir
+
+        # Tell every node to feed its log entries to the collector, which is
+        # what the log assertions read.
+        endpoint = testlib.log_sink_endpoint()
+        if endpoint is not None:
+            start_args.setdefault('args', [])
+            start_args['args'] += [
+                '-ns_server', 'log_tcp_sink',
+                cluster_run_lib.quote_string_for_erl(endpoint)]
 
         connect_args = {'start_index': first_node_index,
                         'password': auth[1]}

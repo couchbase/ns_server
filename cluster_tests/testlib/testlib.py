@@ -30,6 +30,7 @@ import subprocess
 from types import MethodType
 from dataclasses import dataclass, field
 from testlib.node import Node
+from testlib.log_stream import LogCollector, severity_and_above
 import shutil
 
 THIS_FILE_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -120,6 +121,7 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
     maybe_print(f'Using cluster: {repr(cluster)}')
 
     testset_instance = testset['class'](cluster)
+    testset_monitors_mark = log_monitor_mark()
 
     if not config['dry_run']:
         cluster.wait_for_services(testset['requirements'])
@@ -145,6 +147,7 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                                not_ran_test['iter']),
                 error=RuntimeError("testset setup failed"),
                 cluster_name=cluster.short_name()))
+        remove_log_monitors_since(testset_monitors_mark)
         return 0, [err], not_ran, cluster
 
     try:
@@ -179,6 +182,7 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
             errors += log_at_all_nodes(
                         cluster,
                         f'starting test {test} from {testset["name"]}')
+            test_monitors_mark = log_monitor_mark()
 
             if 'fun' in test_dict: # this test is generated
                 if hasattr(testset_instance, test):
@@ -204,6 +208,7 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                 delattr(testset_instance, test)
 
             cluster = testset_instance.cluster
+            remove_log_monitors_since(test_monitors_mark)
 
             if err is not None:
                 if isinstance(err.error, TestNotRun):
@@ -244,6 +249,7 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                                             seed=teardown_seed)
         if err is not None:
             errors.append(err)
+        remove_log_monitors_since(testset_monitors_mark)
 
     return executed - not_run_by_request, errors, not_ran, cluster
 
@@ -933,6 +939,100 @@ def assert_no_audit_event(node, event_id, predicate=None, since_offset=0,
                if e.get('id') == event_id and predicate(e)]
     assert matches == [], \
         f'expected no audit event id={event_id}, got: {matches}'
+
+
+# =============================================================================
+# ns_server log helpers
+#
+# Every node feeds its log entries to the framework's collector
+# (testlib/log_stream.py, fed by apps/ns_server/src/cb_log_tcp_sink.erl).
+# Nothing is kept unless a monitor asks for it: a test adds a monitor with a
+# filter, does the thing, and then asserts on the monitor.
+#
+# Monitors are independent and scoped, so the framework, a testset and a test
+# can each have their own and they accumulate in parallel.  A monitor only sees
+# what is logged after it is added.
+# =============================================================================
+
+_log_collector = None
+
+
+def start_log_collector():
+    """Start collecting the log feeds of every node started from now on."""
+    global _log_collector
+    assert _log_collector is None, 'log collector is already running'
+    _log_collector = LogCollector()
+    return _log_collector
+
+
+def stop_log_collector():
+    global _log_collector
+    if _log_collector is not None:
+        _log_collector.stop()
+        _log_collector = None
+
+
+def log_sink_endpoint():
+    """Where nodes should feed their logs, or None if we collect nothing."""
+    if _log_collector is None:
+        return None
+    return _log_collector.endpoint
+
+
+def add_log_monitor(pattern=None, severity=None, logger=None, module=None,
+                    node=None, vm='ns_server', predicate=None, **kwargs):
+    """Start collecting the log entries matching these filters.
+
+    All the filters that are given must match.  `pattern` is a substring when
+    it is a str and a regular expression when it is a compiled re.Pattern;
+    `severity` is one severity or a list of them (see severity_and_above), and
+    is matched exactly; `node` is a Node, a list of them, or None for every
+    node; `vm` is 'ns_server', 'babysitter' or None for either.
+
+    Returns the reference that owns the monitor: it collects until that
+    reference is dropped, so a local stops with the test and self.<something>
+    with the testset, and nothing has to be cleaned up by hand.  Keep the
+    reference - a monitor whose reference is not stored collects nothing - or
+    use it as a context manager to end it with the block.
+    """
+    collector = log_collector()
+    return collector.add_monitor(pattern=pattern, severity=severity,
+                                 logger=logger, module=module, node=node,
+                                 vm=vm, predicate=predicate, **kwargs)
+
+
+def forget_log_feeds(nodes):
+    """Forget the log feeds of nodes that are gone, so that later barriers do
+    not wait for them.  Called when a cluster is destroyed."""
+    if _log_collector is not None:
+        _log_collector.forget_feeds({n.port for n in nodes})
+
+
+def log_monitor_mark():
+    """Where the monitors created from now on start; for the runner."""
+    if _log_collector is None:
+        return None
+    return _log_collector.monitor_mark()
+
+
+def remove_log_monitors_since(mark):
+    """Destroy the monitors created after the mark, whoever still holds them.
+
+    Monitors normally end with the reference that owns them; this is what the
+    runner uses so that a test whose references are kept alive by a traceback
+    cannot leave them collecting.
+    """
+    if _log_collector is None or mark is None:
+        return
+    _log_collector.remove_monitors_since(mark)
+
+
+def log_collector():
+    """The collector every node feeds; for the framework and its own tests."""
+    assert _log_collector is not None, \
+        'the log collector is not running, so nothing can be asserted about ' \
+        'what was logged'
+    return _log_collector
 
 
 def load_data(cluster, bucket, num_items=1000,

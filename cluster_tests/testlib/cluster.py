@@ -337,6 +337,7 @@ class Cluster:
         kill_nodes(self.processes, get_node_urls(self._nodes),
                    get_terminal_attrs(), self.auth)
         remove_cluster_from_auto_kill(self.index)
+        testlib.forget_log_feeds(self._nodes)
         self.processes = None
 
     def collect_logs(self, log_collection_regex):

@@ -9,6 +9,7 @@
 # will be governed by the Apache License, Version 2.0, included in the file
 # licenses/APL2.txt.
 
+import atexit
 import logging
 logging.getLogger("couchbase.metrics").setLevel(logging.WARNING)
 
@@ -1022,6 +1023,12 @@ def main():
         testlib.maybe_print(f"Discovered cluster: {cluster}")
     else:
         remove_temp_cluster_directories()
+        # Nodes we start feed their log entries here; an existing cluster
+        # was not told to, so there is nothing to collect from it.
+        collector = testlib.start_log_collector()
+        testlib.maybe_print(
+            f"Collecting node log feeds on {collector.endpoint}")
+        atexit.register(testlib.stop_log_collector)
 
     coverage_report_dir = testlib.get_coverage_dir()
     # Remove previous report if it exists
@@ -1117,6 +1124,8 @@ def main():
 
         if not cluster.is_existing_cluster():
             cluster.destroy()
+
+    testlib.stop_log_collector()
 
     testlib.print_wrapped("\n=== Finishing ",
                           max_width=testlib.config['screen_width'])
