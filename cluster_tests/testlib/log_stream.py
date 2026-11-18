@@ -64,6 +64,8 @@ class LogEntry:
     function: str
     line: int
     text: str
+    # set when a monitor collects it, i.e. when some test said it wants it
+    claimed: bool = False
 
     def __str__(self):
         stamp = datetime.fromtimestamp(self.time).isoformat(
@@ -164,6 +166,9 @@ class LogMonitorRef:
     def clear(self):
         return self._monitor().clear()
 
+    def take(self):
+        return self._monitor().take()
+
     def barrier(self, timeout=BARRIER_TIMEOUT, grace=RECONNECT_GRACE):
         return self._monitor().barrier(timeout=timeout, grace=grace)
 
@@ -183,7 +188,8 @@ class LogMonitor:
 
     def __init__(self, collector, pattern=None, severity=None, logger=None,
                  module=None, node=None, vm='ns_server', predicate=None,
-                 max_entries=MAX_MONITOR_ENTRIES, skip_diag_eval=True):
+                 max_entries=MAX_MONITOR_ENTRIES, claims=True,
+                 skip_diag_eval=True):
         assert any(f is not None for f in [pattern, severity, logger, module,
                                            predicate]), \
             'a log monitor needs at least one of pattern, severity, logger, ' \
@@ -198,6 +204,7 @@ class LogMonitor:
         self.vm = vm
         self.predicate = predicate
         self.max_entries = max_entries
+        self.claims = claims
         self.skip_diag_eval = skip_diag_eval
 
         self.cond = threading.Condition()
@@ -296,6 +303,19 @@ class LogMonitor:
             self._count = 0
             self._gaps = []
 
+    def take(self):
+        """(entries, count) collected so far, forgotten in the same step.
+
+        Unlike entries() followed by clear(), nothing that arrives in between
+        is lost.
+        """
+        with self.cond:
+            taken = (self._entries, self._count)
+            self._entries = []
+            self._count = 0
+            self._gaps = []
+            return taken
+
     def barrier(self, timeout=BARRIER_TIMEOUT, grace=RECONNECT_GRACE):
         """Wait until everything logged before now has arrived."""
         self.collector.barrier(self, timeout=timeout, grace=grace)
@@ -327,6 +347,8 @@ class LogMonitor:
             return
         if self.predicate is not None and not self.predicate(entry):
             return
+        if self.claims:
+            entry.claimed = True
         with self.cond:
             self._count += 1
             if len(self._entries) < self.max_entries:
@@ -546,7 +568,7 @@ class LogCollector:
         failed test keeps its references alive: they are locals of the frame
         the exception's traceback holds, and that traceback lives in the run's
         error list.  This is the framework's safety net for that case, so a
-        failed test cannot leave monitors collecting behind it.
+        failed test cannot leave monitors claiming entries behind it.
         """
         with self.lock:
             for monitor_id in [i for i in self.monitors if i >= mark]:

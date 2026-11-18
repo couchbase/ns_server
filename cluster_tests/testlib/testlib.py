@@ -9,6 +9,7 @@
 import atexit
 import glob
 import json
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from math import floor
@@ -139,6 +140,9 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                                         report_name=True,
                                         seed=testset_seed)
 
+    # Also covers what the cluster logged while it was starting.
+    log_errors = log_check_errors(testset_instance, 'setup')
+
     if err is not None:
         # If testset setup fails, all tests were not ran
         for not_ran_test in testset['test_name_list']:
@@ -148,7 +152,9 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                 error=RuntimeError("testset setup failed"),
                 cluster_name=cluster.short_name()))
         remove_log_monitors_since(testset_monitors_mark)
-        return 0, [err], not_ran, cluster
+        return 0, [err] + log_errors, not_ran, cluster
+
+    errors += log_errors
 
     try:
         tests_to_run = []
@@ -202,12 +208,19 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                                   teardown_function='test_teardown',
                                   teardown_seed=test_teardown_seed,
                                   report_name=True,
-                                  seed=test_seed(testiter))
+                                  seed=test_seed(testiter),
+                                  post_check=lambda: run_log_checks(
+                                                       testset_instance,
+                                                       in_test=True))
 
             if 'fun' in test_dict: # this test is generated
                 delattr(testset_instance, test)
 
             cluster = testset_instance.cluster
+            if err is not None or tdown_err is not None:
+                # post_check is skipped when the test raises.  A failed
+                # test is not held to the checks that are about tests only.
+                errors += log_check_errors(testset_instance, test)
             remove_log_monitors_since(test_monitors_mark)
 
             if err is not None:
@@ -249,9 +262,16 @@ def run_testset(testset, cluster, total_testsets_num, seed=None,
                                             seed=teardown_seed)
         if err is not None:
             errors.append(err)
+        errors += log_check_errors(testset_instance, 'teardown')
         remove_log_monitors_since(testset_monitors_mark)
 
     return executed - not_run_by_request, errors, not_ran, cluster
+
+
+def testset_cluster_name(testset):
+    if hasattr(testset, 'cluster'):
+        return testset.cluster.short_name()
+    return "(no cluster)"
 
 
 def test_name(testset, testname, testiter, short_form=False):
@@ -268,7 +288,10 @@ def test_name(testset, testname, testiter, short_form=False):
 def safe_test_function_call(testset, testfunction, args, testiter,
                             teardown_function=None, teardown_seed=None,
                             report_name=False, seed=None, dry_run=None,
-                            timeout=None):
+                            timeout=None, post_check=None):
+    """post_check runs after a test that did not raise and returns an exception
+    if the test is a failure after all, so that it is reported in place, on the
+    test's own line, rather than only in the summary."""
     if timeout is None:
         timeout = config['test_timeout']
     if dry_run is None:
@@ -314,16 +337,18 @@ def safe_test_function_call(testset, testfunction, args, testiter,
             call(teardown_function, teardown_function, [], teardown_seed,
                  teardown_error_report)
 
-        end_report(None, None, finish_time - start_time,
+        post_error = None if post_check is None else post_check()
+        if post_error is not None:
+            error = TestError(name=testname, error=post_error,
+                              cluster_name=testset_cluster_name(testset))
+
+        end_report(post_error, None, finish_time - start_time,
                    time.time() - finish_time)
     except Exception as e:
         not_run = isinstance(e, TestNotRun) and not test_successful
         if not not_run:
             print_traceback()
-        if hasattr(testset, 'cluster'):
-            cluster_name = testset.cluster.short_name()
-        else:
-            cluster_name = "(no cluster)"
+        cluster_name = testset_cluster_name(testset)
         if test_successful: # this is actually a teardown exception
             teardown_error = TestError(name=testname + ' (teardown)',
                                        error=e,
@@ -962,12 +987,16 @@ def start_log_collector():
     global _log_collector
     assert _log_collector is None, 'log collector is already running'
     _log_collector = LogCollector()
+    # Before any node is started, so that what a cluster logs while it boots
+    # is checked too.
+    start_log_checks(_log_collector)
     return _log_collector
 
 
 def stop_log_collector():
     global _log_collector
     if _log_collector is not None:
+        stop_log_checks()
         _log_collector.stop()
         _log_collector = None
 
@@ -994,11 +1023,36 @@ def add_log_monitor(pattern=None, severity=None, logger=None, module=None,
     with the testset, and nothing has to be cleaned up by hand.  Keep the
     reference - a monitor whose reference is not stored collects nothing - or
     use it as a context manager to end it with the block.
+
+    Entries a monitor collects count as accounted for by the log checks, so
+    monitoring a message is also how a test declares that it expects it.
     """
     collector = log_collector()
     return collector.add_monitor(pattern=pattern, severity=severity,
                                  logger=logger, module=module, node=node,
                                  vm=vm, predicate=predicate, **kwargs)
+
+
+def expect_log_errors(node=None, pattern=None, vm=None):
+    """Declare that this test is meant to log errors, so they are not held
+    against it.
+
+        testlib.expect_log_errors(pattern=re.compile('Failed to load CRL'))
+
+    With no arguments any error, from any node and either VM, is fine for
+    the rest of the test.  That is for tests whose errors depend on timing,
+    such as one that stops a node: what the rest of the cluster logs then
+    depends on what it happened to be doing, and no list keeps up.
+
+    There is nothing to keep: the declaration belongs to the test and the
+    runner drops it when the test ends.  That also covers what the server
+    reports after the call that provoked it has already returned - a rejected
+    TLS handshake, say, whose acceptor crashes once the client is long gone -
+    which no scope around that call could catch.
+    """
+    _expected_error_monitors.append(
+        add_log_monitor(pattern=pattern, severity=severity_and_above('error'),
+                        node=node, vm=vm))
 
 
 def forget_log_feeds(nodes):
@@ -1008,11 +1062,16 @@ def forget_log_feeds(nodes):
         _log_collector.forget_feeds({n.port for n in nodes})
 
 
+# What expect_log_errors declared; the runner drops these per test, like the
+# monitors themselves.
+_expected_error_monitors = []
+
+
 def log_monitor_mark():
     """Where the monitors created from now on start; for the runner."""
     if _log_collector is None:
         return None
-    return _log_collector.monitor_mark()
+    return (_log_collector.monitor_mark(), len(_expected_error_monitors))
 
 
 def remove_log_monitors_since(mark):
@@ -1024,7 +1083,9 @@ def remove_log_monitors_since(mark):
     """
     if _log_collector is None or mark is None:
         return
-    _log_collector.remove_monitors_since(mark)
+    collector_mark, declarations = mark
+    _log_collector.remove_monitors_since(collector_mark)
+    del _expected_error_monitors[declarations:]
 
 
 def log_collector():
@@ -1033,6 +1094,123 @@ def log_collector():
         'the log collector is not running, so nothing can be asserted about ' \
         'what was logged'
     return _log_collector
+
+
+# -----------------------------------------------------------------------------
+# Log checks: what must not be in the logs, whatever the test is about.  The
+# runner holds every test to them, so no test has to ask.
+#
+# Each one is a LogCheck in LOG_CHECKS, and they all work the same way: a
+# monitor watches the whole run, and the runner reads it after every setup,
+# test and teardown, so that what it finds is blamed on whatever ran last.  A
+# testset turns a check on or off with the class attribute the check names.
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class LogCheck:
+    # '<count> <what>' is how the failure starts
+    what: str
+    # the testset class attribute that turns it on or off, and what it is
+    # when the testset does not say
+    attr: str
+    default: bool
+    # what to look for: the filters of add_log_monitor
+    filters: dict
+    # matching entries that are fine all the same
+    allowlist: list = field(default_factory=list)
+    # A test can account for an entry by monitoring it (expect_log_errors).
+    # Not for something that is never acceptable: a broad declaration, such
+    # as "this node logs errors", must not be able to hide it.
+    claimable: bool = True
+    # Only what is logged while a test runs counts, as opposed to setup,
+    # teardown and cluster start as well.
+    tests_only: bool = True
+    monitor: object = None
+
+
+LOG_CHECKS = []
+
+
+def start_log_checks(collector):
+    # They do not claim what they collect: the point is to find the entries
+    # no other monitor wanted.
+    for check in LOG_CHECKS:
+        check.monitor = collector.add_monitor(vm=None, claims=False,
+                                              **check.filters)
+
+
+def stop_log_checks():
+    for check in LOG_CHECKS:
+        check.monitor = None
+
+
+def run_log_checks(testset_instance=None, in_test=False, flush=True):
+    """The failure the log checks found in what was logged since the last
+    call, or None.
+
+    Returned rather than raised so that safe_test_function_call can report it
+    on the test's own line, at the moment the test finishes.  What was
+    collected is dropped whether or not a check applies, so it is never
+    blamed on something that runs later.
+    """
+    if _log_collector is None or config['dry_run'] or not LOG_CHECKS:
+        return None
+    if flush:
+        try:
+            # Any of them will do, they all watch every feed.  No grace: this
+            # runs after every test, and a node the test has stopped has
+            # nothing more to say.
+            LOG_CHECKS[0].monitor.barrier(grace=0)
+        except Exception as e:
+            # Not a test failure, but it must not look like a clean check.
+            print(red(f'could not flush the log feeds: {e}'))
+    failures = []
+    for check in LOG_CHECKS:
+        entries, count = check.monitor.take()
+        if check.tests_only and not in_test:
+            continue
+        if not getattr(testset_instance, check.attr, check.default):
+            continue
+        found = [e for e in entries
+                 if not (check.claimable and e.claimed)
+                 and not any(p.search(e.text) for p in check.allowlist)]
+        if len(found) == 0:
+            continue
+        # One line each: these are crash reports as often as not, and where
+        # it was logged is enough to find the whole thing in the node's log.
+        listing = '\n'.join(
+            f'{e.vm} {e.module}:{e.function}:{e.line} {one_line_summary(e)}'
+            for e in found)
+        if count > len(entries):
+            listing += f'\n... and {count - len(entries)} more were not kept'
+        failures.append(f'{len(found)} {check.what}:\n{listing}')
+    if len(failures) == 0:
+        return None
+    return AssertionError('\n'.join(failures))
+
+
+def log_check_errors(testset_instance, stage):
+    """run_log_checks for what has no line of its own in the report, as a
+    list of TestErrors."""
+    error = run_log_checks(testset_instance)
+    if error is None:
+        return []
+    print(red(str(error)))
+    name = test_name(testset_instance, stage, 0)
+    return [TestError(name=f'{name} (log checks)', error=error,
+                      cluster_name=testset_cluster_name(testset_instance))]
+
+
+def one_line_summary(entry, width=140):
+    # Most of these are error_logger reports: banners of '=' and the handler's
+    # own module:line say nothing, the message does.
+    text = ' '.join(re.sub(r'=+', ' ', entry.text).split())
+    head = f'[{entry.severity} {entry.logger} {entry.node}]'
+    room = width - len(head) - 1
+    if len(text) > room:
+        text = text[:room - 3] + '...'
+    return f'{head} {text}'
 
 
 def load_data(cluster, bucket, num_items=1000,

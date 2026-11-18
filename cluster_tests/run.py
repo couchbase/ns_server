@@ -1125,6 +1125,14 @@ def main():
         if not cluster.is_existing_cluster():
             cluster.destroy()
 
+    # Whatever was logged after the last testset; the nodes are gone by now, so
+    # there is nothing to flush.
+    log_error = testlib.run_log_checks(flush=False)
+    if log_error is not None:
+        print(testlib.red(str(log_error)))
+        errors.setdefault('Log checks', []).append(TestError(
+            name='Logged after the last testset',
+            error=log_error, cluster_name='(no cluster)'))
     testlib.stop_log_collector()
 
     testlib.print_wrapped("\n=== Finishing ",
