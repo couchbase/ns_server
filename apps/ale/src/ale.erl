@@ -695,8 +695,24 @@ init([]) ->
                    historical_deks=dict:new(),
                    drop_deks_ref=undefined},
 
+    %% The default loggers are started here, and saved like any other logger,
+    %% only if the table doesn't have them yet: on the VM's first start, or
+    %% after stop_logger/1. Those that ale_sup restarted us with are left to
+    %% restore_config/2, like the others. Starting them afresh would save
+    %% them with no sinks over the ones in the table, and should we die
+    %% before restore_config/2 had put those back, the next init/1 would find
+    %% only these, and the loggers would have lost their sinks for good. It
+    %% would also compile them with no sinks, only for restore_config/2 to
+    %% compile them again with their sinks, leaving them logging nowhere in
+    %% between. Until restore_config/2 puts them back, once their sinks are
+    %% running again, their modules from before the restart, still loaded, go
+    %% on logging to those sinks by name. So nothing in init/1 may log to them
+    %% before then: it would call sinks that aren't running yet.
     State3 = lists:foldl(fun start_default_logger/2, State,
-                         [?ERROR_LOGGER, ?ALE_LOGGER, ?TRACE_LOGGER]),
+                         [Name || Name <- [?ERROR_LOGGER, ?ALE_LOGGER,
+                                           ?TRACE_LOGGER],
+                                  not lists:keymember({logger, Name}, 1,
+                                                      Config)]),
 
     lists:foreach(fun remove_handler_in_init/1, [?ERROR_LOGGER, ?TRACE_LOGGER]),
 
@@ -1094,7 +1110,7 @@ restore_config(Config, State) ->
                 {{sink, Name}, Module, Args, Meta} <- Config],
     Loggers = [Logger || {{logger, _Name}, Logger} <- Config],
     {State1, Failed} = start_sinks(Sinks, State),
-    %% these replace the loggers init/1 has just started
+    %% among these are the default loggers, which init/1 left to us
     State2 = lists:foldl(fun (Logger, StateAcc) ->
                                  compile(StateAcc, Logger)
                          end, State1, Loggers),
@@ -1126,20 +1142,12 @@ maybe_schedule_sink_start_retry(#state{sink_start_retry_timer = undefined} =
 maybe_schedule_sink_start_retry(State) ->
     State.
 
-%% Starts one of the loggers that init/1 always starts, with no sinks.
-%%
-%% Unlike do_start_logger/4, it leaves ?CONFIG_TABLE alone. If ale_sup has
-%% restarted us, the table still has the logger as it was, with the sinks it
-%% had been given, for restore_config/2 to put back. Saving the logger here
-%% would replace that with a logger that has no sinks, and should we then die
-%% before restore_config/2 had put the old one back, the next init/1 would find
-%% only this one, and the logger would have lost its sinks for good. Nor is
-%% there any need to save it: we start it every time.
+%% Starts one of the default loggers, with no sinks, and saves it. init/1 does
+%% so only when the table doesn't have it yet.
 start_default_logger(Name, State) ->
-    compile_unsaved(State, #logger{name=Name,
-                                   loglevel=?DEFAULT_LOGLEVEL,
-                                   sinks=dict:new(),
-                                   formatter=?DEFAULT_FORMATTER}).
+    {ok, NewState} = do_start_logger(Name, ?DEFAULT_LOGLEVEL,
+                                     ?DEFAULT_FORMATTER, State),
+    NewState.
 
 do_start_logger(Name, LogLevel, Formatter, State) ->
     case is_valid_loglevel(LogLevel) of
@@ -1410,16 +1418,9 @@ ensure_logger_handler(Logger) ->
             end
     end.
 
-compile(State, #logger{name=LoggerName} = Logger) ->
-    NewState = compile_unsaved(State, Logger),
-    %% for init/1 to start it again after a restart
-    true = ets:insert(?CONFIG_TABLE, {{logger, LoggerName}, Logger}),
-    NewState.
-
-%% Like compile/2, but leaves ?CONFIG_TABLE alone: see start_default_logger/2.
-compile_unsaved(#state{compile_frozen = Frozen,
-                       loggers=Loggers} = State,
-                #logger{name=LoggerName} = Logger) ->
+compile(#state{compile_frozen = Frozen,
+               loggers=Loggers} = State,
+        #logger{name=LoggerName} = Logger) ->
 
     case Frozen of
         false ->
@@ -1428,6 +1429,8 @@ compile_unsaved(#state{compile_frozen = Frozen,
             ok
     end,
 
+    %% for init/1 to start it again after a restart
+    true = ets:insert(?CONFIG_TABLE, {{logger, LoggerName}, Logger}),
     NewLoggers = dict:store(LoggerName, Logger, Loggers),
     State#state{loggers=NewLoggers}.
 

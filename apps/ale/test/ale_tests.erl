@@ -475,6 +475,10 @@ restore_test_() ->
               assert_failed_restore_retried},
              {"a retry compiles each logger of the sinks it starts once",
               assert_retry_compiles_loggers_once},
+             {"a restart in which every sink starts again compiles no logger",
+              assert_restore_compiles_nothing},
+             {"an event logged right after a restart reaches error_logger's "
+              "sinks", assert_event_logged_after_restart},
              {"a sink that start_sink fails to start is not wanted",
               assert_failed_start_not_wanted},
              {"a sink that restart_sink fails to start is not wanted",
@@ -499,7 +503,7 @@ assert_config_restored() ->
         ok = ale:start_logger(test_logger, info),
         ok = ale:add_sink(test_logger, disk),
         ok = ale:add_sink(test_logger, good, warn),
-        %% a logger that init/1 starts afresh
+        %% a default logger, which init/1 starts itself on the first start
         ok = ale:add_sink(?ERROR_LOGGER, good),
         ok = ale:set_loglevel(?ERROR_LOGGER, warn),
         Before = sorted_diagnostics(),
@@ -610,6 +614,74 @@ collect_loggers_compiled() ->
             []
     end.
 
+%% After a restart in which every sink starts again, every logger, the default
+%% ones included, is loaded already as init/1 would compile it, so none is
+%% compiled: ale can't answer anybody while it compiles one. In particular,
+%% the default loggers aren't started afresh with no sinks, only to be
+%% compiled again with theirs.
+assert_restore_compiles_nothing() ->
+    ok = ale:start_sink(good, ale_test_sink, [{in_use, [good_dek]}]),
+    ok = ale:start_logger(test_logger),
+    ok = ale:add_sink(test_logger, good),
+    ok = ale:add_sink(?ERROR_LOGGER, good),
+    ok = ale:add_sink(?ALE_LOGGER, good),
+    Before = sorted_diagnostics(),
+
+    ?assertEqual([], restart_ale_compiling()),
+
+    ?assertEqual(Before, sorted_diagnostics()),
+    [?assertEqual([good], synced_sink_names(Logger))
+     || Logger <- [test_logger, ?ERROR_LOGGER, ?ALE_LOGGER]],
+    ?assertEqual([], synced_sink_names(?TRACE_LOGGER)),
+    ok.
+
+%% Restarts ale, and returns, sorted, the module of each logger that the new
+%% ale compiles, as many times as it compiles it, leaving out those that it
+%% leaves be as loaded already (see ale_codegen:load_logger/4).
+restart_ale_compiling() ->
+    MFA = {dynamic_compile, load_from_string, 1},
+    {module, _} = code:ensure_loaded(dynamic_compile),
+    1 = erlang:trace_pattern(MFA, true, [global]),
+    %% the new ale, which ale_sup starts
+    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
+    try
+        restart_ale(),
+        Ref = erlang:trace_delivered(all),
+        receive {trace_delivered, all, Ref} -> ok end,
+        lists:sort(collect_modules_compiled())
+    after
+        erlang:trace(new_processes, false, [call]),
+        erlang:trace(all, false, [call]),
+        erlang:trace_pattern(MFA, false, [global])
+    end.
+
+collect_modules_compiled() ->
+    receive
+        {trace, _Pid, call, {dynamic_compile, load_from_string, [Source]}} ->
+            {match, [Module]} =
+                re:run(Source, "^-module\\('([^']+)'\\)\\.",
+                       [{capture, all_but_first, list}]),
+            [list_to_atom(Module) | collect_modules_compiled()]
+    after 0 ->
+            []
+    end.
+
+%% init/1 removes ale's logger handlers, as the ale before the restart left
+%% them, and adds them back once it has put back the loggers they log to. So
+%% an event logged right after a restart reaches the sinks of ?ERROR_LOGGER.
+assert_event_logged_after_restart() ->
+    ok = logger:remove_handler(default),
+    ok = ale:start_sink(reports, ale_test_sync_sink, [{in_use, [reports_dek]}]),
+    ok = ale:add_sink(?ERROR_LOGGER, reports),
+
+    restart_ale(),
+
+    Before = sink_count(reports, logs),
+    logger:error("logged right after the restart"),
+    %% the sink is called, not cast to, so it has counted it by now
+    ?assert(sink_count(reports, logs) > Before),
+    ok.
+
 %% start_sink/3 and restart_sink/3 leave it to their caller to try again. If
 %% ale did too, and got there first, a caller of start_sink/3 would fail with
 %% duplicate_sink from then on.
@@ -683,10 +755,10 @@ assert_stopped_sink_retried() ->
     ?assertEqual([good], synced_sink_names(test_logger)),
     ok.
 
-%% init/1 starts ?ERROR_LOGGER afresh, with no sinks, before it puts back the
-%% sinks the logger had. Should ale die in between, as here, where the sink
-%% kills it while it is being started again, the next init/1 must still find
-%% the logger as it was.
+%% Should ale die while it puts back the sinks and loggers, as here, where the
+%% sink kills it while it is being started again, the next init/1 must still
+%% find each logger as it was: the init/1 that died mustn't have saved
+%% ?ERROR_LOGGER, or any other logger, over the one in the table with no sinks.
 assert_restored_after_failed_init() ->
     ok = logger:remove_handler(default),
     ok = ale:start_sink(killer, ale_test_sink,
