@@ -220,7 +220,8 @@ init_logging() ->
     %% whether or not this node runs the services: ns_port_server starts a
     %% service's disk sink only when it starts the service
     ns_server:start_disk_sinks_if_logs_exist(
-      ns_ports_setup:service_log_files()).
+      ns_ports_setup:service_log_files()),
+    cb_log_tcp_sink:maybe_report_status(ns_server).
 
 do_init_logging() ->
     {ok, Dir} = application:get_env(ns_server, error_logger_mf_dir),
@@ -249,7 +250,10 @@ do_init_logging() ->
               end, [?NS_SERVER_LOGGER, ?ERROR_LOGGER]);
         false ->
             ok
-    end.
+    end,
+
+    cb_log_tcp_sink:maybe_start(ns_server, babysitter,
+                                [?NS_SERVER_LOGGER, ?ERROR_LOGGER]).
 
 stop(_) ->
     ale:info(?NS_SERVER_LOGGER, "Received shutdown request. Terminating."),

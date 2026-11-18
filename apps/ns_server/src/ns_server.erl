@@ -162,7 +162,8 @@ init_logging() ->
     ale:info(?NS_SERVER_LOGGER, "Started & configured logging"),
     %% prometheus_cfg starts prometheus, and so its disk sink, in this VM, but
     %% only while prometheus is enabled
-    start_disk_sinks_if_logs_exist([prometheus_cfg:default_log_file()]).
+    start_disk_sinks_if_logs_exist([prometheus_cfg:default_log_file()]),
+    cb_log_tcp_sink:maybe_report_status(ns_server).
 
 init_log_encryption() ->
     {ok, {ActiveDekId, Deks}} = application:get_env(ns_server, initial_log_deks),
@@ -275,7 +276,13 @@ do_init_logging() ->
               end, AllLoggers ++ [?ACCESS_LOGGER]);
         false ->
             ok
-    end.
+    end,
+
+    %% Key material and the trace logger are deliberately left out of the feed.
+    cb_log_tcp_sink:maybe_start(
+      ns_server, ns_server,
+      ?LOGGERS ++ [?ALE_LOGGER, ?ERROR_LOGGER, ?TRACE_LOGGER,
+                   ?CHRONICLE_ALE_LOGGER, ?ACCESS_LOGGER]).
 
 add_logger_stderr_sink(Logger) ->
     StderrLogLevel = get_loglevel(ns_server, stderr),
