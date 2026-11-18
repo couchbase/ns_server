@@ -1096,6 +1096,13 @@ class CRLTests(testlib.BaseTestSet):
             print("One half expired: status undetermined, details name the "
                   f"CRLs used and the expired one: {details}")
 
+            # The REST details and the Permissive log line are rendered by the
+            # same cb_crl:format_undetermined_details/1, so the log carries the
+            # identical text.
+            log_mon = testlib.add_log_monitor(
+                '(CRL) Certificate status undetermined', severity='warn',
+                module='cb_crl', node=node)
+
             # What makes this distinct from the no-CRL and all-CRLs-expired
             # cases: the surviving half is still loaded and usable, and the
             # status is undetermined anyway.
@@ -1107,6 +1114,15 @@ class CRLTests(testlib.BaseTestSet):
             testlib.assert_eq(r['results'][0]['status'], 'good')
             print("One half expired: Permissive treats the undetermined cert "
                   "as good")
+
+            entry = log_mon.assert_message('treat as valid')
+            # Verbatim, because the REST response and the log line render the
+            # verdict through the same function.
+            assert details in entry.text, \
+                f'expected the REST details {details!r} in the warn log, ' \
+                f'got: {entry.text}'
+            print(f"Rendered for a human: {entry.text}")
+
         finally:
             for ca_id in ca_ids:
                 testlib.delete(node, f'/pools/default/trustedCAs/{ca_id}')
@@ -1371,12 +1387,21 @@ class CRLTests(testlib.BaseTestSet):
                                       'nodeToNode': 'Disabled'},
                     check_intermediate_certs=False)
                 assert_crl_status(self.cluster, expected_status='active')
+
+                # Fail-open has to be visible in the log, otherwise nobody
+                # notices that certificates are not being checked.
+                undetermined = testlib.add_log_monitor(
+                    '(CRL) Certificate status undetermined', severity='warn',
+                    module='cb_crl', node=node)
+
                 r = try_client_auth(node, cert_path)
                 testlib.assert_eq(
                     r.status_code, 200,
                     name='allowed without intermediate cert check')
                 print("Connection allowed "
                       "(checkIntermediateCerts=false)")
+
+                undetermined.assert_message('treat as valid')
 
                 # Step 2: enable checkIntermediateCerts.
                 # The intermediate CA cert is in the Root CA's CRL,
@@ -1399,9 +1424,14 @@ class CRLTests(testlib.BaseTestSet):
                     policy_per_scope={'clientAuth': 'Require',
                                       'nodeToNode': 'Disabled'},
                     check_intermediate_certs=False)
+                undetermined.clear()
                 assert_cert_rejected(
                     lambda: try_client_auth(node, cert_path))
                 print("Connection rejected (leaf cert is undetermined)")
+
+                # Under Require the same undetermined status is a rejection,
+                # not a fail-open, so it must not be warned about.
+                undetermined.assert_empty()
 
                 # Step 4: generate a CRL for leaf cert (issued by intermediate
                 # CA) and check connection is allowed again.
