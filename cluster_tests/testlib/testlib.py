@@ -1107,6 +1107,16 @@ def log_collector():
 # -----------------------------------------------------------------------------
 
 
+# What apps/ale/src/ale_redact.erl takes for a private key: a PEM header, or a
+# public_key record (ssl's {Tag, Der} included) as ~p prints it.  A key that
+# ale_redact has already replaced is not one.
+PRIVATE_KEY_PATTERN = re.compile(
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
+    r"|\{'(?:RSAPrivateKey|DSAPrivateKey|ECPrivateKey|ML-DSAPrivateKey"
+    r"|SLH-DSAPrivateKey|PrivateKeyInfo|OneAsymmetricKey)',"
+    r"(?!\s*'\*\*\* redacted \*\*\*')")
+
+
 @dataclass
 class LogCheck:
     # '<count> <what>' is how the failure starts
@@ -1129,7 +1139,14 @@ class LogCheck:
     monitor: object = None
 
 
-LOG_CHECKS = []
+LOG_CHECKS = [
+    # A private key in a log is never expected, at any severity and at any
+    # point of the run.
+    LogCheck(what='log entries contain a private key',
+             attr='check_logged_private_keys', default=True,
+             filters={'pattern': PRIVATE_KEY_PATTERN},
+             claimable=False, tests_only=False),
+]
 
 
 def start_log_checks(collector):

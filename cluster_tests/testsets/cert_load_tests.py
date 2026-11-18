@@ -76,6 +76,31 @@ class CertLoadTests(testlib.BaseTestSet):
             testlib.assert_eq(r_final.status_code, 204,
                               f"status for deletion of {ca_id}")
 
+    def logged_private_key_check_test(self):
+        """The framework's own check: a private key in a log fails the test."""
+        node = self.cluster.connected_nodes[0]
+        # start from a clean slate, whatever was collected before
+        testlib.run_log_checks(self)
+
+        for leak in ['{\'PrivateKeyInfo\', <<"not a real key">>}',
+                     '<<"-----BEGIN RSA PRIVATE KEY-----\\nMIIB">>']:
+            testlib.diag_eval(node, f'ale:debug(ns_server, "~p", [{leak}]).')
+            error = testlib.run_log_checks(self)
+            assert error is not None, f'{leak} was logged and not noticed'
+            assert 'contain a private key' in str(error) \
+                and 'unknown:unknown' in str(error), \
+                f'unexpected failure text: "{error}"'
+
+        # error_logger events go through ale_redact, and what it leaves
+        # behind is not a key
+        redacted = testlib.add_log_monitor("'*** redacted ***'", node=node)
+        testlib.diag_eval(
+            node,
+            'error_logger:error_msg("~p", '
+            '[{\'PrivateKeyInfo\', <<"not a real key">>}]).')
+        redacted.assert_at_least(1)
+        testlib.assert_eq(testlib.run_log_checks(self), None)
+
     def rsa_private_key_pkcs1_test(self):
         self.generate_and_load_cert('rsa')
 
