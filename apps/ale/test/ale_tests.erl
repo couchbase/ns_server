@@ -92,6 +92,63 @@ test_ale_codegen() ->
 test_ale_codegen_test() ->
     ?assertEqual(ok, test_ale_codegen()).
 
+%% Compiling a logger is slow, so ale_codegen leaves a logger be that is loaded
+%% as compiled from the same source already.
+codegen_unchanged_logger_test() ->
+    Logger = codegen_test_logger,
+    Module = ale_codegen:logger_impl(Logger),
+    %% with no sinks, the logger's loglevel makes no difference to it
+    Sinks = [{test_sink, ale_utils:sink_id(test_sink), debug,
+              ale_stderr_sink:meta()}],
+    try
+        Compiles =
+            count_calls(
+              {dynamic_compile, load_from_string, 1},
+              fun () ->
+                      [ok = ale_codegen:load_logger(Logger, LogLevel,
+                                                    ?DEFAULT_FORMATTER, Sinks)
+                       || LogLevel <- [info, info, debug]]
+              end),
+        ?assertEqual(2, Compiles)
+    after
+        code:purge(Module),
+        code:delete(Module),
+        code:purge(Module)
+    end.
+
+%% How many times Body calls MFA.
+count_calls({M, _, _} = MFA, Body) ->
+    {module, M} = code:ensure_loaded(M),
+    Self = self(),
+    %% a process can't receive the trace messages about itself
+    Tracer = spawn_link(fun () -> count_calls_loop(Self, 0) end),
+    1 = erlang:trace_pattern(MFA, true, [global]),
+    1 = erlang:trace(Self, true, [call, {tracer, Tracer}]),
+    try
+        Body()
+    after
+        erlang:trace(Self, false, [call]),
+        erlang:trace_pattern(MFA, false, [global])
+    end,
+    TraceRef = erlang:trace_delivered(Self),
+    receive
+        {trace_delivered, Self, TraceRef} ->
+            ok
+    end,
+    Tracer ! {done, Self},
+    receive
+        {calls, Tracer, Count} ->
+            Count
+    end.
+
+count_calls_loop(Parent, Count) ->
+    receive
+        {trace, Parent, call, _} ->
+            count_calls_loop(Parent, Count + 1);
+        {done, Parent} ->
+            Parent ! {calls, self(), Count}
+    end.
+
 %% ale_sup is one_for_all, so a crash of any of its children restarts ale.
 %% ale used to be unable to survive that: init/1 removes the
 %% ?ERROR_LOGGER/?TRACE_LOGGER handlers left behind by the previous
