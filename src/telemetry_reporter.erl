@@ -103,7 +103,7 @@ handle_call({ingest, Opts, Payload}, _From,
     {reply, ingest_external_payload(Opts, Payload, MaxExternalNodes), State};
 handle_call({push_report, HiddenSettings}, From,
             #state{report_pid = undefined, push_waiter = undefined} = State) ->
-    NewReportPid = send_report(HiddenSettings),
+    NewReportPid = send_report(HiddenSettings, push),
     {noreply, State#state{report_pid = NewReportPid,
                           push_waiter = From}};
 handle_call({push_report, _}, _From, #state{} = State) ->
@@ -116,7 +116,7 @@ handle_cast(_Info, State) ->
 
 handle_info(report, #state{enabled = true,
                            report_pid = undefined} = State) ->
-    NewReportPid = send_report(build_settings()),
+    NewReportPid = send_report(build_settings(), scheduled),
     {noreply, State#state{report_pid = NewReportPid}};
 handle_info(report, State) ->
     %% Ignore unnecessary report message, when either reporting is disabled, or
@@ -223,7 +223,7 @@ restart_timer(#state{report_timer_ref = TRef} = State, ReportIntervalMs) ->
     timer:cancel(TRef),
     restart_timer(State#state{report_timer_ref = undefined}, ReportIntervalMs).
 
-send_report(Config) ->
+send_report(Config, Type) ->
     Parent = self(),
     spawn_link(
       fun () ->
@@ -253,7 +253,10 @@ send_report(Config) ->
                                  {failure, _} -> failure
                              end,
               update_metric(MetricResult),
-              Sent = [{Key, Version} || {Key, _, Version} <- Payloads],
+              %% A push can go to another portal, so its payloads are left for
+              %% the next scheduled report
+              Sent = [{Key, Version} || Type =:= scheduled,
+                                        {Key, _, Version} <- Payloads],
               Parent ! {report_done, Result, Sent}
       end).
 
@@ -464,7 +467,8 @@ push_report_test_() ->
       {"Rejected", fun push_report_rejected_t/0},
       {"Bad JSON", fun push_report_bad_json_t/0},
       {"Crash", fun push_report_crash_t/0},
-      {"Payloads", fun scheduled_report_payloads_t/0}]}.
+      {"Payloads", fun scheduled_report_payloads_t/0},
+      {"Push keeps payloads", fun push_report_payloads_t/0}]}.
 
 push_report_disabled_t() ->
     ?assertEqual({error, disabled}, push_report(#{})),
@@ -533,6 +537,14 @@ scheduled_report_payloads_t() ->
     ?assertListsEqual([#{<<"id">> => <<"a">>, <<"v">> => 1},
                        #{<<"id">> => <<"b">>, <<"v">> => 1}], Reported),
     ?assertEqual([{<<"b">>, 2}, {<<"c">>, 1}], unsent_payloads()).
+
+push_report_payloads_t() ->
+    meck:expect(menelaus_rest, json_request_hilevel, 4, ok),
+    ok = ingest_test_payload("a", 1),
+    Settings = (build_settings())#{reporting_enabled => true},
+
+    ?assertEqual(success, push_report(Settings)),
+    ?assertEqual([{<<"a">>, 1}], unsent_payloads()).
 
 %% Hold each post until the test sends the response
 expect_post() ->
