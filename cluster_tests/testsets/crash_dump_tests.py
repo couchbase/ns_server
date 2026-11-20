@@ -24,7 +24,7 @@ class CrashDumpTests(testlib.BaseTestSet):
 
     @staticmethod
     def requirements():
-        return testlib.ClusterRequirements(num_nodes=2, num_connected=2)
+        return testlib.ClusterRequirements(num_nodes=3, num_connected=2)
 
     def setup(self):
         self.dir = tempfile.mkdtemp(prefix='crash_dumps.')
@@ -35,6 +35,8 @@ class CrashDumpTests(testlib.BaseTestSet):
         reset_alerts(self.cluster)
 
     def test_teardown(self):
+        for node in self.cluster.connected_nodes[2:]:
+            self.cluster.eject_node(node, self.cluster.connected_nodes[0])
         # So that a failed test doesn't leave the directory set for the next
         set_dir(self.cluster, '')
 
@@ -111,12 +113,7 @@ class CrashDumpTests(testlib.BaseTestSet):
         set_dir(self.cluster, self.dir)
         self.wait_for_dumps_in_dir(True)
         node = self.cluster.connected_nodes[0]
-        info = testlib.get_succ(node, '/nodes/self').json()
-        # Unsafe characters are replaced and the name is truncated
-        node_name = re.sub('[^A-Za-z0-9._@-]', '_', info['otpNode'])[:64]
-        expected = re.compile(
-            f'erl_crash\\.dump\\.[0-9]+\\.{re.escape(node_name)}\\.'
-            f'{re.escape(info["nodeUUID"])}\\.ns_couchdb')
+        expected = dump_name_re(node, 'ns_couchdb')
         old_pid = couchdb_os_pid(node)
 
         slogan = 'crash_dump_tests'
@@ -157,6 +154,30 @@ class CrashDumpTests(testlib.BaseTestSet):
         set_dir(self.cluster, '')
         self.wait_for_dumps_in_dir(False)
 
+    @tag(Tag.LowUrgency)
+    def add_node_test(self):
+        set_dir(self.cluster, self.dir)
+        self.wait_for_dumps_in_dir(True)
+
+        new_node = self.cluster.disconnected_nodes()[0]
+        self.cluster.add_node(new_node)
+        # The joined node has a new uuid and possibly a new name, which must
+        # be in the dump names
+        expected = [dump_name_re(new_node, vm)
+                    for vm in ['babysitter', 'ns_server', 'ns_couchdb']]
+
+        def dumps_named_as_expected():
+            paths = dump_paths(new_node)
+            return all(os.path.dirname(p) == self.dir and r.fullmatch(
+                os.path.basename(p)) for p, r in zip(paths, expected))
+
+        testlib.poll_for_condition(
+            dumps_named_as_expected, sleep_time=0.5, attempts=20,
+            msg=f'wait for crash dump paths on {new_node}')
+        self.wait_for_saved_location(True)
+        self.wait_for_effective_dirs(
+            {n.hostname(): self.dir for n in self.cluster.connected_nodes})
+
     def wait_for_dumps_in_dir(self, expected):
         # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
         # crash dumps to self.dir
@@ -187,6 +208,26 @@ class CrashDumpTests(testlib.BaseTestSet):
                 lambda: saved_location(node) == expected_text,
                 sleep_time=0.5, attempts=20,
                 msg=f'wait for saved crash dump location on {node}')
+
+
+# Dump name of the given VM of node in a custom directory
+def dump_name_re(node, vm):
+    info = testlib.get_succ(node, '/nodes/self').json()
+    # Unsafe characters are replaced and the name is truncated
+    node_name = re.sub('[^A-Za-z0-9._@-]', '_', info['otpNode'])[:64]
+    return re.compile(
+        f'erl_crash\\.dump\\.[0-9]+\\.{re.escape(node_name)}\\.'
+        f'{re.escape(info["nodeUUID"])}\\.{vm}')
+
+
+# ERL_CRASH_DUMP of babysitter, ns_server and ns_couchdb of node
+def dump_paths(node):
+    code = ('Nodes = [ns_server:get_babysitter_node(), node(), '
+            'ns_node_disco:couchdb_node()], '
+            'list_to_binary(lists:join(" ", [rpc:call(N, os, getenv, '
+            '["ERL_CRASH_DUMP"]) || N <- Nodes])).')
+    text = testlib.diag_eval(node, code).text
+    return re.fullmatch('<<"(.*)">>', text)[1].split(' ')
 
 
 # The location couchbase-server.sh applies on start
