@@ -98,6 +98,10 @@ init([]) ->
     ets:new(?TABLE, [named_table, set]),
     {ok, update_config(#state{})}.
 
+handle_call({ingest, _Opts, _Payload}, _From,
+            #state{enabled = false} = State) ->
+    %% Only scheduled reports clear payloads, so they could build up
+    {reply, ok, State};
 handle_call({ingest, Opts, Payload}, _From,
             #state{max_external_nodes = MaxExternalNodes} = State) ->
     {reply, ingest_external_payload(Opts, Payload, MaxExternalNodes), State};
@@ -182,6 +186,9 @@ update_config(State0) ->
     Config = build_settings(),
 
     Enabled = get_setting(reporting_enabled, Config),
+    %% Payloads can't be updated while reporting is off, so clear them rather
+    %% than send outdated ones in a push or once it's turned back on
+    Enabled orelse ets:delete_all_objects(?TABLE),
     MaxExternalNodes = get_setting(external_nodes_max_count, Config),
     State1 = State0#state{enabled = Enabled,
                           max_external_nodes = MaxExternalNodes},
@@ -468,7 +475,9 @@ push_report_test_() ->
       {"Bad JSON", fun push_report_bad_json_t/0},
       {"Crash", fun push_report_crash_t/0},
       {"Payloads", fun scheduled_report_payloads_t/0},
-      {"Push keeps payloads", fun push_report_payloads_t/0}]}.
+      {"Push keeps payloads", fun push_report_payloads_t/0},
+      {"Disabled reporting drops payloads",
+       fun disabled_reporting_payloads_t/0}]}.
 
 push_report_disabled_t() ->
     ?assertEqual({error, disabled}, push_report(#{})),
@@ -485,10 +494,9 @@ push_report_enabled_t() ->
               Result = push_report(Settings),
               Parent ! {result, Result}
       end),
-    %% Wait for report process to exit. It only exists once the first push has
-    %% been accepted
-    ReportPid = receive {post_report, Pid, _} -> Pid
-                after ?LONG_TIMEOUT -> error(timeout) end,
+    %% Wait for the report to be posted, which only happens once the first push
+    %% has been accepted
+    {ReportPid, _} = wait_for_post(),
 
     %% Attempting to push while another push is in progress fails
     ?assertEqual({error, report_in_progress}, push_report(Settings)),
@@ -523,6 +531,7 @@ push_report_crash_t() ->
                  push_report(Settings)).
 
 scheduled_report_payloads_t() ->
+    enable_reporting(),
     ok = ingest_test_payload("a", 1),
     ok = ingest_test_payload("b", 1),
     {ReportPid, Body} = start_scheduled_report(),
@@ -539,12 +548,24 @@ scheduled_report_payloads_t() ->
     ?assertEqual([{<<"b">>, 2}, {<<"c">>, 1}], unsent_payloads()).
 
 push_report_payloads_t() ->
+    enable_reporting(),
     meck:expect(menelaus_rest, json_request_hilevel, 4, ok),
     ok = ingest_test_payload("a", 1),
-    Settings = (build_settings())#{reporting_enabled => true},
+    Settings = build_settings(),
 
     ?assertEqual(success, push_report(Settings)),
     ?assertEqual([{<<"a">>, 1}], unsent_payloads()).
+
+disabled_reporting_payloads_t() ->
+    ok = ingest_test_payload("a", 1),
+    ?assertEqual([], unsent_payloads()),
+
+    enable_reporting(),
+    ok = ingest_test_payload("a", 1),
+    ?assertEqual([{<<"a">>, 1}], unsent_payloads()),
+    set_reporting(false),
+    sync_reporter(),
+    ?assertEqual([], unsent_payloads()).
 
 %% Hold each post until the test sends the response
 expect_post() ->
@@ -557,13 +578,24 @@ expect_post() ->
                         after ?LONG_TIMEOUT -> error(timeout) end
                 end).
 
+set_reporting(Enabled) ->
+    fake_ns_config:update_snapshot([{?CONFIG_KEY,
+                                     #{reporting_enabled => Enabled}}]),
+    leader_registry:send(?MODULE, config_change).
+
+enable_reporting() ->
+    expect_post(),
+    set_reporting(true),
+    %% Enabling reporting starts a report straight away
+    {ReportPid, _} = wait_for_post(),
+    finish_report(ReportPid, ok).
+
 %% Return the report process and body once the report is posted
 start_scheduled_report() ->
-    expect_post(),
-    %% Enabling reporting starts a report straight away
-    fake_ns_config:update_snapshot([{?CONFIG_KEY,
-                                     #{reporting_enabled => true}}]),
-    leader_registry:send(?MODULE, config_change),
+    leader_registry:send(?MODULE, report),
+    wait_for_post().
+
+wait_for_post() ->
     receive {post_report, Pid, Body} -> {Pid, Body}
     after ?LONG_TIMEOUT -> error(timeout) end.
 
@@ -576,6 +608,11 @@ finish_report(ReportPid, Response) ->
                                leader_registry:whereis_name(?MODULE)),
                      State#state.report_pid =:= undefined
              end, ?LONG_TIMEOUT, 10).
+
+%% Return once the reporter has handled what this process sent it
+sync_reporter() ->
+    sys:get_state(leader_registry:whereis_name(?MODULE)),
+    ok.
 
 ingest_test_payload(Instance, V) ->
     Payload = #{id => list_to_binary(Instance), v => V},
