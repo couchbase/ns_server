@@ -923,6 +923,12 @@ def load_data(cluster, bucket, num_items=1000,
     assert result.returncode == 0, \
         f"cbc-pillowfight failed: {result.stderr}"
 
+def load_docs(cluster, bucket, prefix, n):
+    for i in range(n):
+        post_succ(cluster,
+                  f'/pools/default/buckets/{bucket}/docs/{prefix}{i}',
+                  data={'value': json.dumps({'v': i})})
+
 def wait_for_data(cluster, bucket, ndocs, sleep_time=1, attempts=60):
     def loaded():
         resp = get_succ(cluster, f'/pools/default/buckets/{bucket}')

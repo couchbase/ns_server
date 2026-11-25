@@ -1895,7 +1895,7 @@ continue_flush_bucket(BucketName, Nodes) ->
           end),
     case stop_all_fusion_uploaders(BucketName) of
         nothing_to_do ->
-            ok;
+            do_complete_flush(BucketName, Nodes);
         ok ->
             case fusion_janitor:delete_namespace(BucketName) of
                 ok ->
