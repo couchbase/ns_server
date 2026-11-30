@@ -216,7 +216,11 @@ init_logging() ->
       fun () ->
               do_init_logging()
       end),
-    ale:info(?NS_SERVER_LOGGER, "Brought up babysitter logging").
+    ale:info(?NS_SERVER_LOGGER, "Brought up babysitter logging"),
+    %% whether or not this node runs the services: ns_port_server starts a
+    %% service's disk sink only when it starts the service
+    ns_server:start_disk_sinks_if_logs_exist(
+      ns_ports_setup:service_log_files()).
 
 do_init_logging() ->
     {ok, Dir} = application:get_env(ns_server, error_logger_mf_dir),
@@ -237,8 +241,7 @@ do_init_logging() ->
 
     case misc:get_env_default(ns_server, dont_suppress_stderr_logger, false) of
         true ->
-            ale:stop_sink(stderr),
-            ok = ale:start_sink(stderr, ale_stderr_sink, []),
+            ok = ale:restart_sink(stderr, ale_stderr_sink, []),
 
             lists:foreach(
               fun (Logger) ->

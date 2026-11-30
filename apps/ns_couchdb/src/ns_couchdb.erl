@@ -132,8 +132,7 @@ init_logging() ->
 
     case misc:get_env_default(ns_couchdb, dont_suppress_stderr_logger, false) of
         true ->
-            ale:stop_sink(stderr),
-            ok = ale:start_sink(stderr, ale_stderr_sink, []),
+            ok = ale:restart_sink(stderr, ale_stderr_sink, []),
 
             lists:foreach(
               fun (Logger) ->

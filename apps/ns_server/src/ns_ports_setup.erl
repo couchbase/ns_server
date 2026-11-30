@@ -19,7 +19,7 @@
          sync/0, create_erl_node_spec/4,
          shutdown_ports/0, build_cbauth_env_vars/2, get_rpc_prefix/1,
          build_cbauth_revrpc_url/2, remote_build_cbauth_revrpc_url/1,
-         should_run/2, should_run/3]).
+         should_run/2, should_run/3, service_log_files/0]).
 
 start() ->
     proc_lib:start_link(?MODULE, setup_body_tramp, []).
@@ -364,6 +364,13 @@ goport_defs() ->
       cont_backup => #def{exe = "cbcontbk",
                           rpc = cbcontbk,
                           log = ?CONT_BACKUP_LOG_FILENAME}}.
+
+%% The log file of each service, whether or not this node runs it, by the
+%% service's name, which is also the name ns_port_server gives its disk sink.
+service_log_files() ->
+    [{Service, Log} ||
+        {Service, #def{log = Log}} <- maps:to_list(goport_defs()),
+        Log =/= undefined].
 
 get_rpc_prefix(Service) ->
     #def{rpc = RPCService} = maps:get(Service, goport_defs()),
