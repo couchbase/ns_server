@@ -23,18 +23,52 @@ logger_impl(Logger) ->
 extended_impl(LogLevel) ->
     list_to_atom([$x | atom_to_list(LogLevel)]).
 
+%% Leaves the logger be if it is loaded already, as compiled from the same
+%% source: compiling a logger is slow, and there is no need to when it is set
+%% up again just as it is.
 load_logger(LoggerName, LogLevel, Formatter, Sinks) ->
-    SourceCode = logger(LoggerName, LogLevel, Formatter, Sinks),
-    {module, _} = dynamic_compile:load_from_string(SourceCode),
-    ok.
+    {SourceHash, SourceCode} = source(LoggerName, LogLevel, Formatter, Sinks),
+    case loaded_source_hash(logger_impl(LoggerName)) of
+        SourceHash ->
+            ok;
+        _ ->
+            {module, _} = dynamic_compile:load_from_string(SourceCode),
+            ok
+    end.
 
 logger(LoggerName, LogLevel, Formatter, Sinks) ->
+    {_SourceHash, SourceCode} = source(LoggerName, LogLevel, Formatter, Sinks),
+    SourceCode.
+
+%% The source of the logger, and the SHA-256 of it, which the source records
+%% as attribute ale_source_sha256 so that it can be found in the module once it
+%% is loaded.
+source(LoggerName, LogLevel, Formatter, Sinks) ->
     LoggerNameStr = atom_to_list(LoggerName),
-    lists:flatten([header(LoggerNameStr),
-                   "\n",
-                   exports(),
-                   "\n",
-                   definitions(LoggerNameStr, LogLevel, Formatter, Sinks)]).
+    Body = [exports(),
+            "\n",
+            definitions(LoggerNameStr, LogLevel, Formatter, Sinks)],
+    <<SourceHash:256>> =
+        crypto:hash(sha256, unicode:characters_to_binary(Body)),
+    {SourceHash,
+     lists:flatten([header(LoggerNameStr),
+                    io_lib:format("-ale_source_sha256(~b).~n", [SourceHash]),
+                    "\n",
+                    Body])}.
+
+loaded_source_hash(Module) ->
+    case code:is_loaded(Module) of
+        {file, _} ->
+            case lists:keyfind(ale_source_sha256, 1,
+                               Module:module_info(attributes)) of
+                {ale_source_sha256, [SourceHash]} ->
+                    SourceHash;
+                false ->
+                    undefined
+            end;
+        false ->
+            undefined
+    end.
 
 header(LoggerName) ->
     io_lib:format("-module('~s').~n", [atom_to_list(logger_impl(LoggerName))]).
