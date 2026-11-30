@@ -92,7 +92,7 @@ class ContBackupEncryptionTests(testlib.BaseTestSet):
                 f' <<"{km_url}">>}}]}}, '
                 f'{{encryption_secret_id, {self.secret_id}}}]).')
 
-            load_docs(self.cluster, bucket, 'a', 100)
+            testlib.load_docs(self.cluster, bucket, 'a', 100)
 
             old_deks = poll_mcd_deks(self.cluster, node, bucket, 1)
             old_dek = old_deks[0]
@@ -109,7 +109,7 @@ class ContBackupEncryptionTests(testlib.BaseTestSet):
             # uploaded and stay on disk
             set_tree_writable(dest, False)
 
-            load_docs(self.cluster, bucket, 'b', 100)
+            testlib.load_docs(self.cluster, bucket, 'b', 100)
             gens = testlib.poll_for_condition(
                 lambda: backup_generations(node, bucket_uuid) or False,
                 sleep_time=2, timeout=200,
@@ -155,7 +155,7 @@ class ContBackupEncryptionTests(testlib.BaseTestSet):
             # It runs a backup only if it has new tables queued, so keep
             # writing (to all vbuckets) to trigger a backup every interval.
             def old_dek_removed():
-                load_docs(self.cluster, bucket, 'c', 50)
+                testlib.load_docs(self.cluster, bucket, 'c', 50)
                 return old_dek not in bucket_dek_ids_on_disk(node,
                                                              bucket_uuid)
 
@@ -196,13 +196,6 @@ class ContBackupEncryptionTests(testlib.BaseTestSet):
             lambda: not stale.parent.parent.parent.exists(),
             sleep_time=1, timeout=60,
             msg='wait for backup dir to be removed on leave')
-
-
-def load_docs(cluster, bucket, prefix, n):
-    for i in range(n):
-        testlib.post_succ(cluster,
-                          f'/pools/default/buckets/{bucket}/docs/{prefix}{i}',
-                          data={'value': json.dumps({'v': i})})
 
 
 def poll_mcd_deks(cluster, node, bucket, count):

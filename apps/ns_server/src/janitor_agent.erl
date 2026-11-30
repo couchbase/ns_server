@@ -1485,7 +1485,15 @@ decode_vbucket_details(VBDetails) ->
 handle_query_vbuckets({query_vbuckets, VBs, Keys, Options},
                       #state{bucket_name = BucketName,
                              rebalance_status = finished} = State) ->
-    NewState = consider_doing_flush(State),
+    NewState =
+        case testconditions:get({skip_flush_on_query_vbuckets, BucketName}) of
+            true ->
+                %% Test only hook. See MB-75485. Mimics a node that hasn't
+                %% yet received the flushseq bump when janitor queries it.
+                State;
+            _ ->
+                consider_doing_flush(State)
+        end,
     case proplists:get_value(failover_nodes, Options, []) of
         [] ->
             ok;
@@ -1927,6 +1935,9 @@ wait_for_memcached_test_setup() ->
     %% meck.
     meck:new(ns_memcached),
 
+    meck:new(testconditions),
+    meck:expect(testconditions, get, fun (_) -> false end),
+
     {ok, ServerPid} = start_link(wait_for_memcached_test_bucket()),
     ServerPid.
 
@@ -1935,6 +1946,7 @@ wait_for_memcached_test_teardown(ServerPid) ->
     %% tests may leave the server in an unresponsive state.
     misc:unlink_terminate_and_wait(ServerPid, shutdown),
 
+    meck:unload(testconditions),
     meck:unload(ns_memcached),
     meck:unload(ns_config),
     meck:unload(ns_storage_conf),
