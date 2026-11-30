@@ -434,7 +434,7 @@ maybe_delete_dir_content(Dir, Txn, Recursive) ->
     end.
 
 %% performs quorum read
--spec sync_quorum(integer()) -> ok | {error, timeout}.
+-spec sync_quorum(integer() | undefined) -> ok | {error, timeout}.
 sync_quorum(Timeout) ->
     try
         case Timeout of
@@ -444,7 +444,7 @@ sync_quorum(Timeout) ->
                 chronicle_kv:sync(metakv, Timeout)
         end
     catch
-        exit:{error, timeout} ->
+        exit:timeout ->
             {error, timeout}
     end.
 
@@ -929,6 +929,15 @@ basic_test_() ->
                             test_set([key1, subkey1, root], v0, new, true)),
                ?assertMatch({ok, _}, test_delete_dir([root], true)),
                ?assertEqual({error, not_found}, get_dir([root], false))
+       end},
+      {"sync_quorum timeout",
+       fun () ->
+               ?assertEqual(ok, sync_quorum(1000)),
+               %% as chronicle_rsm:leader_request/3 does on a timeout
+               meck:expect(chronicle_kv, sync, 1, meck:raise(exit, timeout)),
+               meck:expect(chronicle_kv, sync, 2, meck:raise(exit, timeout)),
+               ?assertEqual({error, timeout}, sync_quorum(undefined)),
+               ?assertEqual({error, timeout}, sync_quorum(1000))
        end}]}.
 
 start_watch(Watch) ->
