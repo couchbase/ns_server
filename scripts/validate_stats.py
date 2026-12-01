@@ -52,6 +52,8 @@ class StatsValidator:
         self.apis = self.DEFAULT_APIS
 
         self.endpoint_stats = {}
+        # Dict of (stat_name, reason) for format issues
+        self.format_issues = {}
 
         with open(self.descriptors, 'r') as file:
             self.json_data = json.load(file,
@@ -138,6 +140,62 @@ class StatsValidator:
                     apis_string = ", ".join(duplicate_stats[stat])
                     print(f"{stat} (found in: {apis_string})", file=sys.stderr)
 
+        # Print stats with duplicate HELP/TYPE lines or whose samples are
+        # not returned as a single consecutive group.
+        for api in self.apis:
+            issues = self.format_issues.get(api, [])
+            if issues:
+                print(f"\nStats with format issues in {api}:\n",
+                      file=sys.stderr)
+                for stat, reason in issues:
+                    print(f"{stat} ({reason})", file=sys.stderr)
+
+    def check_format(self, api, text):
+        issues = []
+        reported = set()
+        comment_counts = {}
+        types = {}
+        seen_samples = set()
+        prev_sample = None
+
+        def report(stat, reason):
+            if (stat, reason) not in reported:
+                reported.add((stat, reason))
+                issues.append((stat, reason))
+
+        # A histogram's (or summary's) _bucket, _count and _sum samples form
+        # one family, which may be reported label set by label set.
+        def family(name):
+            for suffix in ('_bucket', '_count', '_sum'):
+                base = name[:-len(suffix)]
+                if name.endswith(suffix) and \
+                        types.get(base) in ('histogram', 'summary'):
+                    return base
+            return name
+
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('#'):
+                parts = line.split(None, 3)
+                if len(parts) >= 3 and parts[1] in ('HELP', 'TYPE'):
+                    key = (parts[2], parts[1])
+                    comment_counts[key] = comment_counts.get(key, 0) + 1
+                    if comment_counts[key] > 1:
+                        report(parts[2], f"duplicate {parts[1]}")
+                    if parts[1] == 'TYPE' and len(parts) == 4:
+                        types[parts[2]] = parts[3]
+                continue
+            name = family(line.split('{', 1)[0].split(None, 1)[0])
+            if name != prev_sample:
+                if name in seen_samples:
+                    report(name, "not grouped")
+                seen_samples.add(name)
+                prev_sample = name
+
+        self.format_issues[api] = issues
+
     def known_stat(self, stat_name):
         if stat_name in self.json_data:
             if not "found" in self.json_data[stat_name]:
@@ -180,6 +238,8 @@ class StatsValidator:
 
         with s.get(url=u, headers=None,
                    auth=(self.user, self.password)) as resp:
+            # Check for duplicate TYPE/HELP and incorrect grouping
+            self.check_format(api, resp.text)
             count = 0
             for family in text_string_to_metric_families(resp.text):
                 # The family.name doesn't include the suffix, if any, while
