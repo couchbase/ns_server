@@ -29,6 +29,9 @@ start_link() ->
 %% ===================================================================
 
 init([]) ->
+    %% here, so that the table belongs to us and outlives our children: see
+    %% ale:create_config_table/0
+    ok = ale:create_config_table(),
     {ok, { {one_for_all, 5, 10},
            [{ale_dymamic_sup,
              {ale_dynamic_sup, start_link, []},

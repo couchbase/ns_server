@@ -21,7 +21,7 @@
 -export([start_link/0, authenticate/2, settings/0, wipe/0, storage_path/1,
          get_auth_info/0, get_auth_info/1, derived_metrics/2,
          with_applied_defaults/1, derived_metrics_interval/1,
-         max_scrape_int/0]).
+         max_scrape_int/0, default_log_file/0]).
 
 -export_type([stats_settings/0]).
 
@@ -58,6 +58,10 @@
                                     %% approximate max interval so that 2K
                                     %% indexes fit in 1GB
 -define(PROMETHEUS_SHUTDOWN_TIMEOUT, 20000). %% 20s, in milliseconds
+%% The name of prometheus's port, which ns_port_server also gives the port's
+%% disk sink; see specs/1 and default_log_file/0.
+-define(PORT_NAME, prometheus).
+-define(DEFAULT_LOG_FILE_NAME, "prometheus.log").
 -define(AUTO_CALCULATED, -1).
 -define(USE_SCRAPE_INTERVAL, -1).
 -define(MISSING_INT, -1).
@@ -145,6 +149,13 @@ start_link() ->
 settings() ->
     gen_server:call(?MODULE, settings).
 
+%% {SinkName, LogFile} of prometheus's disk sink, as ns_port_server starts it
+%% for specs/1, unless stats_settings overrides log_file_name. For
+%% ns_server:start_disk_sinks_if_logs_exist/1, which runs before ns_config does.
+-spec default_log_file() -> {atom(), string()}.
+default_log_file() ->
+    {?PORT_NAME, ?DEFAULT_LOG_FILE_NAME}.
+
 -spec default_settings() -> [stats_setting()].
 default_settings() ->
     HighCardServices = config_profile:get_value({prometheus,
@@ -156,7 +167,7 @@ default_settings() ->
      {wal_compression, false},
      {storage_path, "./stats_data"},
      {config_file, "prometheus.yml"},
-     {log_file_name, "prometheus.log"},
+     {log_file_name, ?DEFAULT_LOG_FILE_NAME},
      {prometheus_auth_enabled, true},
      {prometheus_auth_filename, ns_to_prometheus_filename()},
      {log_level, "debug"},
@@ -354,7 +365,7 @@ specs(Settings) ->
     Env = generate_prometheus_env(Settings),
     LogFile = proplists:get_value(log_file_name, Settings),
     MaybeCgroups = cgroups:maybe_service_cgroup_path(prometheus),
-    {prometheus, path_config:component_path(bin, "prometheus"), Args,
+    {?PORT_NAME, path_config:component_path(bin, "prometheus"), Args,
      [via_goport, exit_status, stderr_to_stdout, {env, Env},
       {log, LogFile}] ++ MaybeCgroups}.
 

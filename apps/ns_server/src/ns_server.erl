@@ -14,8 +14,8 @@
 -export([start/2, stop/1, get_loglevel/1, init_log_encryption/0,
          setup_node_names/0, get_babysitter_node/0, get_babysitter_cookie/0,
          get_babysitter_pid/0, read_cookie_file/1, start_disk_sink/2,
-         get_disk_sink_rotation_opts/1, adjust_loglevel/2, set_tls_key_log/1,
-         add_logger_stderr_sink/1]).
+         start_disk_sinks_if_logs_exist/1, get_disk_sink_rotation_opts/1,
+         adjust_loglevel/2, set_tls_key_log/1, add_logger_stderr_sink/1]).
 
 -include("ns_common.hrl").
 -include_lib("ale/include/ale.hrl").
@@ -159,7 +159,10 @@ init_logging() ->
       fun () ->
               do_init_logging()
       end),
-    ale:info(?NS_SERVER_LOGGER, "Started & configured logging").
+    ale:info(?NS_SERVER_LOGGER, "Started & configured logging"),
+    %% prometheus_cfg starts prometheus, and so its disk sink, in this VM, but
+    %% only while prometheus is enabled
+    start_disk_sinks_if_logs_exist([prometheus_cfg:default_log_file()]).
 
 init_log_encryption() ->
     {ok, {ActiveDekId, Deks}} = application:get_env(ns_server, initial_log_deks),
@@ -195,8 +198,8 @@ do_init_logging() ->
     ok = start_disk_sink(disk_json_rpc, ?JSON_RPC_LOG_FILENAME),
     ok = start_disk_sink(disk_tls_key_log, ?TLS_KEY_LOG_FILENAME),
 
-    ok = start_sink(ns_log, ns_log_sink, []),
-    ok = start_sink(cb_log_counter, cb_log_counter_sink, []),
+    ok = ale:restart_sink(ns_log, ns_log_sink, []),
+    ok = ale:restart_sink(cb_log_counter, cb_log_counter_sink, []),
 
     lists:foreach(
       fun (Logger) ->
@@ -264,7 +267,7 @@ do_init_logging() ->
 
     case misc:get_env_default(dont_suppress_stderr_logger, false) of
         true ->
-            ok = start_sink(stderr, ale_stderr_sink, []),
+            ok = ale:restart_sink(stderr, ale_stderr_sink, []),
 
             lists:foreach(
               fun (Logger) ->
@@ -280,16 +283,68 @@ add_logger_stderr_sink(Logger) ->
     ok = ale:add_sink(Logger, stderr,
                       adjust_loglevel(LogLevel, StderrLogLevel)).
 
-start_sink(Name, Module, Args) ->
-    ale:stop_sink(Name),
-    ale:start_sink(Name, Module, Args).
-
 start_disk_sink(Name, FileName) ->
     {ok, Dir} = application:get_env(ns_server, error_logger_mf_dir),
     DiskSinkOpts = get_disk_sink_opts(Name),
 
     Path = filename:join(Dir, FileName),
-    start_sink(Name, ale_disk_sink, [Path, DiskSinkOpts]).
+    ale:restart_sink(Name, ale_disk_sink, [Path, DiskSinkOpts]).
+
+%% Starts disk sink Name of LogFile, as start_disk_sink/2 does, for each
+%% {Name, LogFile} in Sinks for which LogFile, or any file it is rotated to, is
+%% on disk. For the logs of ports that ns_port_server starts a disk sink for
+%% only when it starts the port, whether or not the port is running now. Only a
+%% running disk sink reports the DEKs its files use, including that they are
+%% unencrypted, and re-encrypts them when one is dropped. So otherwise, once a
+%% VM that had stopped running such a port restarted, the DEKs of the port's
+%% logs would be dropped while the logs still used them, leaving the logs
+%% unreadable, and if log encryption was enabled, the logs would never be
+%% encrypted. If the VM starts the port, ns_port_server starts the sink again.
+%%
+%% Hence, as with the VM's own disk sinks, if any of these sinks fails to
+%% start, the VM fails to start: each that fails is logged, and once all have
+%% been tried, this raises.
+start_disk_sinks_if_logs_exist(Sinks) ->
+    {ok, Dir} = application:get_env(ns_server, error_logger_mf_dir),
+    Failed =
+        lists:filtermap(
+          fun ({Name, LogFile}) ->
+                  Result =
+                      try
+                          has_log_files(Dir, LogFile) andalso
+                              start_disk_sink(Name, LogFile)
+                      catch
+                          T:E:Stack ->
+                              {T, E, Stack}
+                      end,
+                  case Result of
+                      false ->
+                          false;
+                      ok ->
+                          false;
+                      Error ->
+                          %% Logging exits too while a sync sink it logs to,
+                          %% such as stderr, is down, say because ale died and
+                          %% is being restarted. That must not keep the other
+                          %% sinks from being tried, and the error raised says
+                          %% what failed anyway.
+                          catch ?log_error("Failed to start disk sink ~p of "
+                                           "~s: ~p", [Name, LogFile, Error]),
+                          {true, {Name, LogFile, Error}}
+                  end
+          end, Sinks),
+    case Failed of
+        [] ->
+            ok;
+        _ ->
+            erlang:error({failed_to_start_disk_sinks, Failed})
+    end.
+
+%% Whether Dir has any of the files a disk sink of LogFile writes: LogFile,
+%% and the files it is rotated to.
+has_log_files(Dir, LogFile) ->
+    filelib:is_regular(filename:join(Dir, LogFile)) orelse
+        filelib:wildcard(LogFile ++ ".*", Dir) =/= [].
 
 get_disk_sink_opts(Name) ->
   PerSinkOpts = misc:get_env_default(ns_server, list_to_atom("disk_sink_opts_" ++ atom_to_list(Name)), []),
