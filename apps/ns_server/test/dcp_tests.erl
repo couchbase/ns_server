@@ -63,8 +63,9 @@ dcp_test_setup(#{nodes := Nodes,
         lists:foldl(
           fun(Bucket, Acc) ->
                   {ok, DcpSupPid} = dcp_sup:start_link(Bucket),
+                  CountTable = ets:new(dcp_connection_count, [set, public]),
                   {ok, DCPReplicationManagerPid} =
-                      dcp_replication_manager:start_link(Bucket),
+                      dcp_replication_manager:start_link(Bucket, CountTable),
                   {ok, ReplicationManagerPid} =
                       replication_manager:start_link(Bucket),
 
