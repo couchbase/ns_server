@@ -329,42 +329,18 @@ key_to_binary(Key) when is_binary(Key) ->
 key_to_binary(Key) when is_list(Key) ->
     list_to_binary(Key).
 
-%% Split the <proc-name>/<stat-name> list in order to group them by
-%% <stat-name>. For example, these stats:
-%%
-%%   {<<"sigar_port/page_faults_raw">>,552},
-%%   {<<"saslauthd-port/page_faults_raw">>,838},
-%%   {<<"prometheus/page_faults_raw">>,6217},
-%%
-%% are grouped by stat-name:
-%%
-%%   [
-%%    {<<"page_faults_raw">>,
-%%     [
-%%      {<<"sigar_port">>,552},
-%%      {<<"saslauthd-port">>,838},
-%%      {<<"prometheus">>,6217}
-%%     ]
-%%    }
-%%   ]
-%%
-%% so they can be reported as:
-%%
-%%   sysproc_page_faults_raw{proc="sigar_port",category="system-processes"}
-%%   sysproc_page_faults_raw{proc="saslauthd-port",category="system-processes"}
-%%   sysproc_page_faults_raw{proc="prometheus,category="system-processes"}
-%%
-sysproc_group_by(SysProcStats) ->
-    %% Convert the list into [{StatName, {ProcName, Value}]
-    Converted =
-        [{StatName, {ProcName, Value}} ||
-         {StatProcName, Value} <- SysProcStats,
-         [ProcName, StatName] <- [binary:split(StatProcName, <<"/">>)]],
-
-    maps:groups_from_list(
-      fun ({StatName, _}) -> StatName end,
-      fun ({_, Value}) -> Value end,
-      Converted).
+%% Samples are {MetaName, Metric}. Every sample of a metric name must be
+%% reported contiguously under a single TYPE/HELP: Prometheus parsers reject
+%% a second TYPE line for the same name.
+report_grouped(Samples, ReportMetricFun, ReportMetaFun) ->
+    Groups = maps:groups_from_list(fun ({Name, _}) -> key_to_binary(Name) end,
+                                   fun ({_, Metric}) -> Metric end,
+                                   Samples),
+    lists:foreach(
+      fun ({Name, Metrics}) ->
+              ReportMetaFun(Name),
+              lists:foreach(ReportMetricFun, lists:sort(Metrics))
+      end, lists:sort(maps:to_list(Groups))).
 
 report_system_stats(ReportMetricFun, ReportMetaFun) ->
     Stats = gen_server:call(?MODULE, get_stats),
@@ -373,88 +349,75 @@ report_system_stats(ReportMetricFun, ReportMetaFun) ->
 
 report_system_stats(ReportMetricFun, ReportMetaFun, Stats, Mounts) ->
     SystemStats = proplists:get_value("@system", Stats, []),
-    SystemStatsSorted = lists:sort(SystemStats),
-    lists:foldl(
-      fun ({Key, Val}, AccIn) ->
-              KeyBin = key_to_binary(Key),
-              {StatName, Labels0} =
-                case KeyBin of
-                    <<"cpu_host_seconds_total_", Mode/binary>> ->
-                        {<<"cpu_host_seconds_total">>,
-                         [{<<"mode">>, Mode}]};
-                    <<"pressure/", PsiKey/binary>> ->
-                        get_pressure_name_labels(PsiKey);
-                    <<"cpu_cgroup_seconds_total_", Mode/binary>> ->
-                        {<<"cpu_cgroup_seconds_total">>,
-                         [{<<"mode">>, Mode}]};
-                    _ ->
-                        {KeyBin, []}
-                end,
-              case StatName =:= AccIn of
-                  true ->
-                      %% Same stat name as prior one so no need to output
-                      %% meta again.
-                      ok;
-                  false ->
-                      ReportMetaFun([<<"sys_">>, StatName])
-              end,
-              Labels = Labels0 ++ [{<<"category">>, <<"system">>}],
-              ReportMetricFun({<<"sys">>, StatName, Labels, Val}),
-              StatName
-      end, undefined, SystemStatsSorted),
+    SystemSamples =
+        lists:map(
+          fun ({Key, Val}) ->
+                  KeyBin = key_to_binary(Key),
+                  {StatName, Labels0} =
+                    case KeyBin of
+                        <<"cpu_host_seconds_total_", Mode/binary>> ->
+                            {<<"cpu_host_seconds_total">>,
+                             [{<<"mode">>, Mode}]};
+                        <<"pressure/", PsiKey/binary>> ->
+                            get_pressure_name_labels(PsiKey);
+                        <<"cpu_cgroup_seconds_total_", Mode/binary>> ->
+                            {<<"cpu_cgroup_seconds_total">>,
+                             [{<<"mode">>, Mode}]};
+                        _ ->
+                            {KeyBin, []}
+                    end,
+                  Labels = Labels0 ++ [{<<"category">>, <<"system">>}],
+                  {[<<"sys_">>, StatName],
+                   {<<"sys">>, StatName, Labels, Val}}
+          end, SystemStats),
+    report_grouped(SystemSamples, ReportMetricFun, ReportMetaFun),
 
+    %% Stats are named <proc-name>/<stat-name>, e.g.
+    %% <<"sigar_port/page_faults_raw">> is reported as
+    %% sysproc_page_faults_raw{proc="sigar_port",category="system-processes"}
     SysProcStats = proplists:get_value("@system-processes", Stats, []),
-    SysProcGroupBy = sysproc_group_by(SysProcStats),
-
-    maps:foreach(
-      fun (StatName, ProcNamesValues) ->
-              {ReportedName, Labels0} =
-                case StatName of
-                    <<"cpu_seconds_total_", Mode/binary>> ->
-                        {<<"cpu_seconds_total">>, [{<<"mode">>, Mode}]};
-                    _ ->
-                        {StatName, []}
-                end,
-              ReportMetaFun([<<"sysproc_">>, ReportedName]),
-              lists:foreach(
-                fun ({ProcName, Value}) ->
-                        Labels = Labels0 ++
-                            [{<<"proc">>, ProcName},
-                             {<<"category">>, <<"system-processes">>}],
-                        ReportMetricFun({<<"sysproc">>, ReportedName,
-                                         Labels, Value})
-                end, ProcNamesValues)
-      end, SysProcGroupBy),
+    SysProcSamples =
+        lists:filtermap(
+          fun ({StatProcName, Value}) ->
+                  case binary:split(StatProcName, <<"/">>) of
+                      [ProcName, StatName] ->
+                          {ReportedName, Labels0} =
+                            case StatName of
+                                <<"cpu_seconds_total_", Mode/binary>> ->
+                                    {<<"cpu_seconds_total">>,
+                                     [{<<"mode">>, Mode}]};
+                                _ ->
+                                    {StatName, []}
+                            end,
+                          Labels = Labels0 ++
+                              [{<<"proc">>, ProcName},
+                               {<<"category">>, <<"system-processes">>}],
+                          {true, {[<<"sysproc_">>, ReportedName],
+                                  {<<"sysproc">>, ReportedName, Labels,
+                                   Value}}};
+                      _ ->
+                          false
+                  end
+          end, SysProcStats),
+    report_grouped(SysProcSamples, ReportMetricFun, ReportMetaFun),
 
     DiskStats = proplists:get_value("@system-disks", Stats, []),
-    DiskStatsOrdered =
-        maps:groups_from_list(
-          fun ({{_DiskName, StatName}, _Value}) ->
-                  case binary:split(StatName, <<"_ms">>) of
-                      [Start, <<>>] -> <<Start/binary, "_seconds">>;
-                      _ -> StatName
-                  end
-          end,
+    DiskSamples =
+        lists:map(
           fun ({{DiskName, StatName}, Value}) ->
-                  ReportedValue =
+                  {ReportedName, ReportedValue} =
                     case binary:split(StatName, <<"_ms">>) of
-                        [_Start, <<>>] ->
-                             to_seconds_bin(Value, millisecond);
-                        _ -> Value
+                        [Start, <<>>] ->
+                            {<<Start/binary, "_seconds">>,
+                             to_seconds_bin(Value, millisecond)};
+                        _ ->
+                            {StatName, Value}
                     end,
-                  {DiskName, ReportedValue}
-          end,
-          DiskStats),
-
-    maps:foreach(
-      fun (StatName, DiskValueList) ->
-              ReportMetaFun([<<"sys_disk_">>, StatName]),
-              lists:foreach(
-                fun ({DiskName, Value}) ->
-                        ReportMetricFun({<<"sys_disk">>, StatName,
-                                         [{<<"disk">>, DiskName}], Value})
-                end, DiskValueList)
-      end, DiskStatsOrdered),
+                  {[<<"sys_disk_">>, ReportedName],
+                   {<<"sys_disk">>, ReportedName, [{<<"disk">>, DiskName}],
+                    ReportedValue}}
+          end, DiskStats),
+    report_grouped(DiskSamples, ReportMetricFun, ReportMetaFun),
 
     length(Mounts) =:= 0 orelse ReportMetaFun(<<"sys_disk_usage_ratio">>),
     lists:foreach(
@@ -478,10 +441,10 @@ report_audit_stats(ReportMetricFun, ReportMetaFun) ->
 
 report_couchdb_stats(ReportMetricFun, ReportMetaFun) ->
     ThisNodeBuckets = ns_bucket:node_bucket_names_of_type(node(), membase),
-    [report_couch_stats(B, ReportMetricFun, ReportMetaFun) ||
-     B <- ThisNodeBuckets].
+    Samples = lists:flatmap(fun couch_stats_samples/1, ThisNodeBuckets),
+    report_grouped(Samples, ReportMetricFun, ReportMetaFun).
 
-report_couch_stats(Bucket, ReportMetricFun, ReportMetaFun) ->
+couch_stats_samples(Bucket) ->
     Stats = try
                 ns_couchdb_api:fetch_raw_stats(Bucket)
             catch
@@ -493,33 +456,23 @@ report_couch_stats(Bucket, ReportMetricFun, ReportMetaFun) ->
     SpatialStats = proplists:get_value(spatial_per_ddoc_stats, Stats, []),
     ViewsDiskSize = proplists:get_value(couch_views_actual_disk_size, Stats),
 
+    Sample = fun (Name, L, V) -> {Name, {Name, L, V}} end,
     Labels = [{<<"bucket">>, Bucket}],
-    case ViewsDiskSize of
-        undefined -> ok;
-        _ ->
-            ReportMetaFun(couch_views_actual_disk_size),
-            ReportMetricFun({couch_views_actual_disk_size, Labels,
-                             ViewsDiskSize})
-    end,
-    lists:foreach(
+    [Sample(couch_views_actual_disk_size, Labels, ViewsDiskSize) ||
+     ViewsDiskSize =/= undefined] ++
+    lists:flatmap(
       fun ({Sig, Disk, Data, Ops}) ->
-            L = [{<<"signature">>, Sig} | Labels],
-            ReportMetaFun(couch_views_disk_size),
-            ReportMetricFun({couch_views_disk_size, L, Disk}),
-            ReportMetaFun(couch_views_data_size),
-            ReportMetricFun({couch_views_data_size, L, Data}),
-            ReportMetaFun(couch_views_ops),
-            ReportMetricFun({couch_views_ops, L, Ops})
-      end, ViewsStats),
-    lists:foreach(
+              L = [{<<"signature">>, Sig} | Labels],
+              [Sample(couch_views_disk_size, L, Disk),
+               Sample(couch_views_data_size, L, Data),
+               Sample(couch_views_ops, L, Ops)]
+      end, ViewsStats) ++
+    lists:flatmap(
       fun ({Sig, Disk, Data, Ops}) ->
-            L = [{<<"signature">>, Sig} | Labels],
-            ReportMetaFun(couch_spatial_disk_size),
-            ReportMetricFun({couch_spatial_disk_size, L, Disk}),
-            ReportMetaFun(couch_spatial_data_size),
-            ReportMetricFun({couch_spatial_data_size, L, Data}),
-            ReportMetaFun(couch_spatial_ops),
-            ReportMetricFun({couch_spatial_ops, L, Ops})
+              L = [{<<"signature">>, Sig} | Labels],
+              [Sample(couch_spatial_disk_size, L, Disk),
+               Sample(couch_spatial_data_size, L, Data),
+               Sample(couch_spatial_ops, L, Ops)]
       end, SpatialStats).
 
 report_cbauth_stats(ReportMetricFun, ReportMetaFun) ->
@@ -755,7 +708,7 @@ convert_to_reported_event(_) -> skip.
 %% Report cluster-wide stats (stored in chronicle).
 report_cluster_stats(ReportMetricFun, ReportMetaFun) ->
     Counters = ns_cluster:counters(),
-    lists:foreach(
+    Samples = lists:flatmap(
       fun ({Key, Val}) ->
               KeyBin = key_to_binary(Key),
               {Event, StatName} =
@@ -777,13 +730,14 @@ report_cluster_stats(ReportMetricFun, ReportMetaFun) ->
                 end,
             case Event of
                 skip ->
-                    ok;
+                    [];
                 _ ->
-                    ReportMetaFun([?METRIC_PREFIX, StatName]),
                     Label = [{<<"event">>, Event}],
-                    ReportMetricFun({<<"cm">>, StatName, Label, Val})
+                    [{[?METRIC_PREFIX, StatName],
+                      {<<"cm">>, StatName, Label, Val}}]
             end
-      end, Counters).
+      end, Counters),
+    report_grouped(Samples, ReportMetricFun, ReportMetaFun).
 
 %% Delete stats for the specified bucket.
 delete_bucket_stats(Bucket) when is_list(Bucket) ->
@@ -846,24 +800,23 @@ report_ns_server_derived_stats(ReportFun, ReportMetaFun) ->
         {ok, []} ->
             ok;
         {ok, Metrics} ->
-            lists:map(
-              fun ({[{<<"metric">>, {Props}}, {<<"value">>, [_, Value]}]}) ->
-                      report_derived_stats(Props, Value, ReportFun,
-                                           ReportMetaFun);
-                  ({[{<<"value">>, [_, Value]}, {<<"metric">>, {Props}}]}) ->
-                      report_derived_stats(Props, Value, ReportFun,
-                                           ReportMetaFun)
-              end, Metrics);
+            Samples =
+                lists:map(
+                  fun ({[{<<"metric">>, {Props}}, {<<"value">>, [_, V]}]}) ->
+                          derived_stat_sample(Props, V);
+                      ({[{<<"value">>, [_, V]}, {<<"metric">>, {Props}}]}) ->
+                          derived_stat_sample(Props, V)
+                  end, Metrics),
+            report_grouped(Samples, ReportFun, ReportMetaFun);
         {error, Err} ->
             ?log_error("Failed to get derived ns_server stats: ~p", [Err])
     end.
 
-report_derived_stats(Props, Value, ReportFun, ReportMetaFun) ->
+derived_stat_sample(Props, Value) ->
     Name = proplists:get_value(<<"__name__">>, Props),
     Props2 = proplists:delete(<<"__name__">>, Props),
     Props3 = proplists:delete(<<"name">>, Props2),
-    ReportMetaFun(Name),
-    ReportFun({Name, Props3, Value}).
+    {Name, {Name, Props3, Value}}.
 
 low_cardinality_stats() ->
     [{c, {<<"rest_request_enters">>, []}},
@@ -894,12 +847,12 @@ report_stat({{mw, F, Window, {BinName, Labels}}, BucketsQ}, ReportMetricFun,
     FullName = [?METRIC_PREFIX, BinName],
     SkipMeta orelse ReportMetaFun(FullName),
     ReportMetricFun({FullName, Labels, Value});
-report_stat(Histogram, ReportMetricFun, ReportMetaFun, _SkipMeta) ->
+report_stat(Histogram, ReportMetricFun, ReportMetaFun, SkipMeta) ->
     [{h, {Name, Labels}, _Max, Units}, Sum, Inf | Buckets] =
         tuple_to_list(Histogram),
     BinName = iolist_to_binary([Name, <<"_seconds">>]),
 
-    ReportMetaFun([?METRIC_PREFIX, BinName]),
+    SkipMeta orelse ReportMetaFun([?METRIC_PREFIX, BinName]),
 
     BucketName = [?METRIC_PREFIX, BinName, <<"_bucket">>],
     {_, BucketsTotal} =
@@ -1627,8 +1580,112 @@ stats_type_and_help_test_() ->
       {"cbauth stats", fun () -> test_cbauth_stats() end},
       {"empty system stats", fun () -> test_empty_system_stats() end},
       {"missing stat info", fun () -> test_missing_stat_info() end},
-      {"raw stats (SDK)", fun () -> test_raw_stats() end}
+      {"raw stats (SDK)", fun () -> test_raw_stats() end},
+      {"one TYPE per family", fun () -> test_one_type_per_family() end}
      ]}.
+
+%% Stats which share a metric name but come from different keys, labels,
+%% buckets or query results must still be reported as one family.
+test_one_type_per_family() ->
+    ReportMetric =
+        fun (Info) ->
+                menelaus_web_prometheus:report_metric(Info, not_used)
+        end,
+    ReportMeta =
+        fun (FullName) ->
+            menelaus_web_prometheus:report_metric_meta(FullName, not_used)
+        end,
+
+    %% Sorted by key, the two pressure stats alternate, and the sys and user
+    %% keys both map to sysproc_cpu_seconds_total.
+    Stats =
+        [{"@system",
+          [{<<"pressure/host/cpu/some/share_time_stalled/10">>, 1},
+           {<<"pressure/host/cpu/some/total_stall_time_usec">>, 2},
+           {<<"pressure/host/io/some/share_time_stalled/10">>, 3},
+           {<<"pressure/host/io/some/total_stall_time_usec">>, 4}]},
+         {"@system-processes",
+          [{<<"ns_server/cpu_seconds_total_sys">>, 1},
+           {<<"memcached/cpu_seconds_total_sys">>, 2},
+           {<<"ns_server/cpu_seconds_total_user">>, 3},
+           {<<"memcached/cpu_seconds_total_user">>, 4}]},
+         {"@system-disks", []}],
+    report_system_stats(ReportMetric, ReportMeta, Stats, []),
+
+    %% One histogram name with two label sets.
+    ns_server_stats:notify_histogram({<<"http_requests">>, [{code, 200}]}, 5),
+    ns_server_stats:notify_histogram({<<"http_requests">>, [{code, 404}]}, 7),
+    report_ns_server_hc_stats(ReportMetric, ReportMeta),
+
+    %% Each event is a separate counter key, but the rebalance_* ones are
+    %% all reported as cm_rebalance_total, and not consecutively.
+    meck:expect(ns_cluster, counters,
+                fun () ->
+                        [{rebalance_start, 2}, {failover_start, 1},
+                         {rebalance_success, 1}, {rebalance_fail, 1}]
+                end),
+    report_cluster_stats(ReportMetric, ReportMeta),
+
+    %% Couch stats are fetched per bucket, and per ddoc within a bucket.
+    meck:expect(ns_bucket, node_bucket_names_of_type,
+                fun (_, membase) -> ["a", "b"] end),
+    meck:expect(ns_couchdb_api, fetch_raw_stats,
+                fun (_) ->
+                        [{couch_views_actual_disk_size, 10},
+                         {views_per_ddoc_stats,
+                          [{<<"s1">>, 1, 2, 3}, {<<"s2">>, 4, 5, 6}]}]
+                end),
+    report_couchdb_stats(ReportMetric, ReportMeta),
+
+    %% Prometheus returns derived stats in no particular order, so one name's
+    %% results can be interleaved with another's.
+    Derived = fun (Name, Bucket) ->
+                      {[{<<"metric">>, {[{<<"__name__">>, Name},
+                                         {<<"bucket">>, Bucket}]}},
+                        {<<"value">>, [1, <<"1">>]}]}
+              end,
+    meck:expect(prometheus_cfg, settings, fun () -> [] end),
+    meck:expect(prometheus_cfg, derived_metrics,
+                fun (ns_server, _) ->
+                        [{<<"cm_failover_safeness_level">>, unused},
+                         {<<"couch_docs_actual_disk_size">>, unused}]
+                end),
+    meck:expect(prometheus, determine_timeout, fun (_, _, _) -> 1000 end),
+    meck:expect(prometheus, query,
+                fun (_, _, _, _) ->
+                        Safeness = <<"cm_failover_safeness_level">>,
+                        DiskSize = <<"couch_docs_actual_disk_size">>,
+                        {ok, [Derived(Safeness, <<"a">>),
+                              Derived(DiskSize, <<"a">>),
+                              Derived(Safeness, <<"b">>)]}
+                end),
+    report_ns_server_derived_stats(ReportMetric, ReportMeta),
+
+    Lines = binary:split(iolist_to_binary(get(log)), <<"\n">>,
+                         [global, trim_all]),
+
+    %% Parsers reject a second TYPE line for the same name.
+    Types = [hd(binary:split(T, <<" ">>)) || <<"# TYPE ", T/binary>> <- Lines],
+    ?assertEqual(lists:usort(Types), lists:sort(Types)),
+
+    %% Histograms are reported via a different path than other stats.
+    ?assert(lists:member(<<"cm_http_requests_seconds">>, Types)),
+
+    %% A histogram's _bucket/_count/_sum belong to the same family.
+    Names = [re:replace(hd(binary:split(L, <<"{">>)),
+                        <<"_(bucket|count|sum)$">>, <<>>, [{return, binary}])
+             || L <- Lines, binary:first(L) =/= $#],
+
+    %% Collapse consecutive repeats; a name left appearing twice had its
+    %% samples split by another family's.
+    Runs = lists:foldr(fun (N, [N | _] = Acc) -> Acc;
+                           (N, Acc) -> [N | Acc]
+                       end, [], Names),
+    ?assertEqual(lists:usort(Runs), lists:sort(Runs)),
+
+    %% Not all reported names have metadata in this release (e.g. the per
+    %% ddoc couch_views_* stats), so they are reported without a TYPE.
+    ?assertEqual([], Types -- Runs).
 
 test_system_stats() ->
     Stats =
@@ -1710,30 +1767,30 @@ test_system_stats() ->
           "12\n">>,
         <<"# TYPE sysproc_mem_size gauge\n"
           "# HELP sysproc_mem_size Amount of memory used, by process\n">>,
+        <<"sysproc_mem_size{proc=\"memcached\",category=\"system-processes\"} "
+          "421345214464\n">>,
         <<"sysproc_mem_size{proc=\"ns_server\",category=\"system-processes\"} "
           "422200868864\n">>,
         <<"sysproc_mem_size{proc=\"sigar_port\",category=\"system-processes\"} "
           "421024055296\n">>,
-        <<"sysproc_mem_size{proc=\"memcached\",category=\"system-processes\"} "
-          "421345214464\n">>,
         <<"# TYPE sysproc_page_faults_raw gauge\n"
           "# HELP sysproc_page_faults_raw Number of page faults, by "
           "process\n">>,
-        <<"sysproc_page_faults_raw{proc=\"sigar_port\",category=\"system-"
-          "processes\"} 524\n">>,
-        <<"sysproc_page_faults_raw{proc=\"ns_server\",category=\"system-"
-          "processes\"} 21317\n">>,
         <<"sysproc_page_faults_raw{proc=\"memcached\",category=\"system-"
           "processes\"} 5136\n">>,
+        <<"sysproc_page_faults_raw{proc=\"ns_server\",category=\"system-"
+          "processes\"} 21317\n">>,
+        <<"sysproc_page_faults_raw{proc=\"sigar_port\",category=\"system-"
+          "processes\"} 524\n">>,
         <<"# TYPE sysproc_start_time counter\n"
           "# HELP sysproc_start_time OS specific time when process was "
           "started\n">>,
-        <<"sysproc_start_time{proc=\"sigar_port\",category=\"system-"
-          "processes\"} 1751991353612\n">>,
         <<"sysproc_start_time{proc=\"memcached\",category=\"system-"
           "processes\"} 1751991359703\n">>,
         <<"sysproc_start_time{proc=\"ns_server\",category=\"system-"
           "processes\"} 1751991349389\n">>,
+        <<"sysproc_start_time{proc=\"sigar_port\",category=\"system-"
+          "processes\"} 1751991353612\n">>,
         <<"# TYPE sys_disk_queue gauge\n"
           "# HELP sys_disk_queue Current disk queue length of the disk\n">>,
         <<"sys_disk_queue{disk=\"xvda\"} 0\n">>,

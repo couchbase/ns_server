@@ -238,8 +238,10 @@ error_fetching_activity_test__() ->
             error(fail)
     end,
 
-    ?assertEqual(2, meck:num_calls(activity_tracker, get_activity_from_node,
-                                   ['_'])),
+    %% The second call may not be recorded yet, as meck records a call only
+    %% after the mocked fun returns
+    meck:wait(2, activity_tracker, get_activity_from_node, ['_'],
+              ?TEST_TIMEOUT),
 
     %% Neither refresh should require updating any activity entries
     ?assertEqual(0, meck:num_calls(replicated_dets, change_multiple,
