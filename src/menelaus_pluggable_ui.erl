@@ -15,6 +15,10 @@
 -include("ns_common.hrl").
 -include("cut.hrl").
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 -define(CONFIG_DIR, etc).
 -define(DOCROOTS_DIR, lib).
 -define(PLUGIN_FILE_PATTERN, "pluggable-ui-*.json").
@@ -264,18 +268,6 @@ decode_request_headers_filter({[{Op, BinNames}]}) ->
     Names = [string:to_lower(binary_to_list(Name)) || Name <- BinNames],
     {binary_to_existing_atom(Op, latin1), Names}.
 
-
-%% When we are adding the cb-on-behalf-of Headers we have to drop
-%% "ns-server-ui" and other menelaus-auth-* Headers.
-%% If the "ns-server-ui" Header is present cbauth library
-%% deduces the "ns-server-auth-token" is present.
-
-add_filter_headers({drop, Hdrs}) ->
-    {drop, Hdrs ++ ["ns-server-ui",
-                    "authorization"]};
-add_filter_headers(_HdrFilter) ->
-    _HdrFilter.
-
 %%% =============================================================
 %%%
 proxy_req(RestPrefix, Path, PluginsConfig, Req) ->
@@ -295,7 +287,7 @@ proxy_req(RestPrefix, Path, PluginsConfig, Req) ->
                         [menelaus_rest:special_auth_header(Node)],
 
                     Headers = FwdHeader ++
-                        convert_headers(Req, add_filter_headers(HdrFilter)) ++
+                        convert_headers(Req, HdrFilter) ++
                         forwarded_headers(Req),
                     ExtraConnectOpts = connect_options_for_mb54428(HostPort,
                                                                    Service),
@@ -416,7 +408,17 @@ get_timeout(_Service, Req) ->
 convert_headers(Req, Filter) ->
     RawHeaders = mochiweb_headers:to_list(mochiweb_request:get(headers, Req)),
     Headers = [{convert_header_name(Name), Val} || {Name, Val} <- RawHeaders],
-    filter_headers(Headers, Filter).
+    filter_client_headers(Headers, Filter).
+
+%% The auth headers of a proxied request are set by us: the special user's
+%% credentials and the cb-on-behalf-of/cb-on-behalf-extras of the user we
+%% authenticated. The client's own auth headers must never reach the service,
+%% whatever the plugin's request-headers-filter says: a client-supplied
+%% cb-on-behalf-extras would be honored by the service as coming from us, and
+%% "ns-server-ui" makes cbauth assume an "ns-server-auth-token" is present.
+filter_client_headers(Headers, Filter) ->
+    [Hdr || {Name, _} = Hdr <- filter_headers(Headers, Filter),
+            not menelaus_rest:is_auth_header(Name)].
 
 forwarded_headers(Req) ->
     Socket = mochiweb_request:get(socket, Req),
@@ -453,3 +455,27 @@ server_error(Req, service_not_found) ->
 
 send_server_error(Req, Msg, Code) ->
     menelaus_util:reply_text(Req, Msg, Code).
+
+-ifdef(TEST).
+filter_client_headers_test() ->
+    Headers = [{"Accept", "*/*"},
+               {"Content-Length", "10"},
+               {"Authorization", "Basic dTpw"},
+               {"Cb-On-Behalf-Of", "dTpsb2NhbA=="},
+               {"cb-on-behalf-extras", "cm9sZXM9YWRtaW4="},
+               {"ns-server-auth-token", "token"},
+               {"ns-server-ui", "yes"},
+               {"X-Custom", "v"}],
+    %% Auth headers are dropped on top of a drop filter...
+    ?assertEqual([{"Accept", "*/*"}, {"X-Custom", "v"}],
+                 filter_client_headers(Headers, ?DEF_REQ_HEADERS_FILTER)),
+    ?assertEqual([{"Accept", "*/*"}, {"Content-Length", "10"},
+                  {"X-Custom", "v"}],
+                 filter_client_headers(Headers, {drop, []})),
+    %% ...and even when a keep filter names them explicitly.
+    ?assertEqual([{"Accept", "*/*"}],
+                 filter_client_headers(
+                   Headers, {keep, ["accept", "authorization",
+                                    "cb-on-behalf-of", "cb-on-behalf-extras",
+                                    "ns-server-auth-token", "ns-server-ui"]})).
+-endif.
