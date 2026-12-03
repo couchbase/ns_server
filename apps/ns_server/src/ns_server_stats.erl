@@ -1070,7 +1070,28 @@ do_populate_stats(Count) ->
               KeyBin0 = key_to_binary(Key),
               KeyBin = <<"auto_failover_", KeyBin0/binary>>,
               ns_server_stats:notify_gauge(KeyBin, Val)
-      end, AutoFailoverStats).
+      end, AutoFailoverStats),
+
+    report_cluster_nodes().
+
+%% Every node reports its own view, so the history survives the removal of
+%% any node, including the orchestrator.
+report_cluster_nodes() ->
+    Snapshot = ns_cluster_membership:get_snapshot(),
+    Counts =
+        lists:foldl(
+          fun (Node, Acc) ->
+                  Membership =
+                      ns_cluster_membership:get_cluster_membership(Node,
+                                                                   Snapshot),
+                  maps:update_with(Membership, fun (C) -> C + 1 end, 1, Acc)
+          end, #{active => 0, inactiveAdded => 0, inactiveFailed => 0},
+          ns_cluster_membership:nodes_wanted(Snapshot)),
+    maps:foreach(
+      fun (Membership, Count) ->
+              notify_gauge({<<"cluster_nodes">>, [{membership, Membership}]},
+                           Count)
+      end, Counts).
 
 log_system_stats(TS) ->
     NSServerStats = lists:sort(ets:tab2list(ns_server_system_stats)),

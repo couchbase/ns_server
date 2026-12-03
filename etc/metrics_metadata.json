@@ -140,6 +140,18 @@
         "help": "Total number of cbauth client_cert cache misses",
         "added": "7.6.0"
     },
+    "cm_cluster_nodes": {
+        "type": "gauge",
+        "help": "Number of nodes in the cluster with the given membership, as seen by the reporting node. Every node reports it, so aggregate across nodes with max, not sum",
+        "added": "8.5.0",
+        "stability": "committed",
+        "labels": [
+            {
+                "name": "membership",
+                "help": "Membership of the nodes: active, inactiveAdded or inactiveFailed"
+            }
+        ]
+    },
     "cm_crl_loads_total": {
         "type": "counter",
         "help": "Total number of CRL load attempts made by the Cluster Manager, across uploads, the poll directory, configured URLs and the generated CRL. Polls that load nothing, such as an unchanged file or an HTTP 304, are not counted",

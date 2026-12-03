@@ -201,6 +201,9 @@ setup() ->
     %% doesn't belong in mock_helpers, and will be removed on merge forwards
     meck:new(mb_master, []),
     meck:expect(mb_master, master_node, fun() -> another_node end),
+    meck:new(ns_cluster_membership, [passthrough]),
+    meck:expect(ns_cluster_membership, get_snapshot,
+                fun () -> #{nodes_wanted => {[node()], rev}} end),
 
     PidMap = mock_helpers:setup_mocks([ns_server_stats]),
 
