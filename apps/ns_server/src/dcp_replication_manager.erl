@@ -137,9 +137,13 @@ handle_call({manage_replicators, NeededNodes}, _From,
     dcp_sup:manage_replicators(Bucket, NeededNodes, NeededConnections),
     {reply, ok, State};
 handle_call(get_actual_replications, _From, #state{bucket = Bucket} = State) ->
+    %% Replicators might die between enumerating the supervisor's children and
+    %% enumerating their partitions so we filter
     Replicators =
-        [{Node, dcp_replicator:get_partitions(Pid)} ||
-            {Node, Pid, _, _} <- dcp_sup:get_children(Bucket)],
+        [{Node, Partitions} ||
+            {Node, Pid, _, _} <- dcp_sup:get_children(Bucket),
+            Partitions <- [dcp_replicator:get_partitions(Pid)],
+            is_list(Partitions)],
     Folded = lists:foldl(
                fun({_Node, _Partitions} = This, Acc) ->
                        misc:merge_proplists(
@@ -159,10 +163,15 @@ handle_call(get_actual_replications, _From, #state{bucket = Bucket} = State) ->
 handle_call({get_replicator_pid, Partition}, _From,
             #state{bucket = Bucket} = State) ->
     ChildrenTail =
-        lists:dropwhile(fun ({_, Pid, _, _}) ->
-                                not lists:member(Partition,
-                                                 dcp_replicator:get_partitions(Pid))
-                        end, dcp_sup:get_children(Bucket)),
+        lists:dropwhile(
+          fun ({_, Pid, _, _}) ->
+                  case dcp_replicator:get_partitions(Pid) of
+                      {error, _} ->
+                          true;
+                      Partitions ->
+                          not lists:member(Partition, Partitions)
+                  end
+          end, dcp_sup:get_children(Bucket)),
     RV = case ChildrenTail of
              [{_, Pid, _, _} | _] ->
                  Pid;
