@@ -315,6 +315,35 @@ change_connection_count_t(#{nodes := Nodes,
     assert_connections_for_nodes(Nodes, 2),
     assert_replication_map_for_nodes_and_buckets(Buckets, Map0).
 
+dead_replicator_restart_t(#{nodes := Nodes,
+                            buckets := Buckets,
+                            connections := Connections}, _PidMap) ->
+    [_, OtherNode] = Nodes,
+    ConnectionsMultiple = length(Buckets) * Connections,
+
+    %% Two vBuckets per connection, so every connection has streams
+    Map = [{OtherNode, lists:seq(0, 2 * Connections - 1)}],
+    set_replication_for_buckets(Buckets, Map),
+    assert_connections_for_nodes(Nodes, ConnectionsMultiple),
+
+    %% Kill the last connection of each bucket, which dcp_sup won't restart
+    LastConn = Connections - 1,
+    lists:foreach(
+      fun(Bucket) ->
+              [Pid] = [P || {{_, _, ConnNum}, P, _, _} <-
+                                supervisor:which_children(
+                                  list_to_atom("dcp_sup-" ++ Bucket)),
+                            ConnNum =:= LastConn],
+              exit(Pid, kill)
+      end, Buckets),
+    assert_connections_for_nodes(Nodes,
+                                 ConnectionsMultiple - length(Buckets)),
+
+    %% The next replication update restarts just the dead connection
+    set_replication_for_buckets(Buckets, Map),
+    assert_connections_for_nodes(Nodes, ConnectionsMultiple),
+    assert_replication_map_for_nodes_and_buckets(Buckets, Map).
+
 make_nodes(Count) ->
     [node()] ++
         lists:map(
@@ -365,7 +394,19 @@ dcp_test_() ->
             Conns} || Buckets <- [["Bucket1"]],
             Conns <- [1]],
 
-    TestCombinations = TwoNodeTest ++ MultiNodeTest ++ ConnectionCountChangeTest,
+    DeadReplicatorTest =
+        [{list_to_binary(
+            io_lib:format("Dead replicator restart test buckets ~p "
+                          "connections ~p",
+                          [Buckets, Conns])),
+          fun dead_replicator_restart_t/2,
+          2,
+          Buckets,
+          Conns} || Buckets <- BucketCombinations,
+                    Conns <- ConnectionCombinations],
+
+    TestCombinations = TwoNodeTest ++ MultiNodeTest ++
+        ConnectionCountChangeTest ++ DeadReplicatorTest,
 
     %% foreachx here to let us pass parameters to setup.
     {foreachx,
