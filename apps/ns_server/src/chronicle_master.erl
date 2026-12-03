@@ -110,20 +110,14 @@ is_cluster_node() ->
 
 do_init() ->
     erlang:process_flag(trap_exit, true),
-    Self = self(),
     SelfRef = erlang:make_ref(),
     ?log_debug("Starting with SelfRef = ~p", [SelfRef]),
     subscribe_to_chronicle_events(SelfRef),
 
-    State = #state{self_ref = SelfRef},
-    case is_delegated_operation() of
-        true ->
-            %% If we have a delegated operation run janitor immediately.
-            Self ! janitor,
-            {ok, State};
-        false ->
-            {ok, arm_janitor_timer(State)}
-    end.
+    %% Deciding whether the janitor can run immediately may need a remote
+    %% call, so it is done outside of init.
+    self() ! check_unfinished_operation,
+    {ok, #state{self_ref = SelfRef}}.
 
 do_handle_call({start_failover, Nodes, Ref}, _From, State) ->
     PreviousFailoverNodes = get_prev_failover_nodes(direct),
@@ -172,6 +166,15 @@ do_handle_call(Oper, _From, #state{self_ref = SelfRef} = State) ->
                  cannot_acquire_lock
          end,
     {reply, RV, NewState}.
+
+do_handle_info(check_unfinished_operation, State) ->
+    case can_run_janitor_now() of
+        true ->
+            self() ! janitor,
+            {noreply, State};
+        false ->
+            {noreply, arm_janitor_timer(State)}
+    end;
 
 do_handle_info(arm_janitor_timer, State) ->
     {noreply, arm_janitor_timer(State)};
@@ -237,11 +240,34 @@ operation_key_set(Oper, Lock, SelfRef) ->
             {set, operation_key(), {regular, Oper, Lock, SelfRef}}
     end.
 
-is_delegated_operation() ->
+%% Normally the janitor is delayed to give the master that started the
+%% operation a chance to finish it. There's no point in waiting if that master
+%% is known to be gone.
+can_run_janitor_now() ->
     case chronicle_compat:get(operation_key(), #{}) of
-        {ok, {delegated, _, _, _}} -> true;
-        _ -> false
+        {ok, {delegated, _, _, _}} ->
+            true;
+        {ok, {regular, _, _, Ref}} ->
+            is_operation_owner_gone(node(Ref));
+        _ ->
+            false
     end.
+
+is_operation_owner_gone(Node) when Node =:= node() ->
+    %% Started by the previous incarnation of this process.
+    true;
+is_operation_owner_gone(Node) ->
+    lists:member(Node, nodes()) andalso
+        case rpc:call(Node, mb_master, master_node, [], 5000) of
+            Master when is_atom(Master) ->
+                ?log_debug("Owner ~p of unfinished operation thinks that the "
+                           "master is ~p", [Node, Master]),
+                Master =/= Node;
+            Error ->
+                ?log_debug("Failed to get master from owner ~p of unfinished "
+                           "operation: ~p", [Node, Error]),
+                false
+        end.
 
 get_prev_failover_nodes(Snapshot) ->
     case chronicle_compat:get(Snapshot, failover_opaque_key(), #{}) of
