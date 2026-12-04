@@ -63,11 +63,14 @@ class LdapTests(testlib.BaseTestSet):
 
 
     def test_teardown(self):
+        # Delete ldap settings first: if a test left ldap authorization
+        # enabled with unreachable hosts, deleting an external user would
+        # trigger a (potentially slow) ldap groups lookup
+        testlib.delete_config_key(self.cluster, 'ldap_settings')
         testlib.ensure_deleted(
             self.cluster, f'/settings/rbac/users/external/{LdapTests.user}')
         testlib.ensure_deleted(
             self.cluster, f'/settings/rbac/users/external/{LdapTests.user1}')
-        testlib.delete_config_key(self.cluster, 'ldap_settings')
 
 
     def teardown(self):
