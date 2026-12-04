@@ -25,6 +25,7 @@
          check_dir_on_nodes/2,
          get_local_problems/0,
          get_effective_dir/0,
+         get_effective_dirs/1,
          node_name_changed/0]).
 
 %% RPC from ns_server node
@@ -107,7 +108,7 @@ get_local_problems() ->
     end.
 
 %% Returns the directory this node writes crash dumps to, or undefined if it
-%% isn't known yet.
+%% isn't known yet. Called remotely by get_effective_dirs/1 too.
 -spec get_effective_dir() -> string() | undefined.
 get_effective_dir() ->
     try ets:lookup(?MODULE, effective_dir) of
@@ -118,6 +119,17 @@ get_effective_dir() ->
     catch error:badarg ->
             undefined
     end.
+
+%% Returns the directories the nodes write crash dumps to
+-spec get_effective_dirs([node()]) ->
+          [{node(), {ok, string() | undefined} | {error, term()}}].
+get_effective_dirs(Nodes) ->
+    Results = erpc:multicall(Nodes, ?MODULE, get_effective_dir, [],
+                             ?RPC_TIMEOUT),
+    [{N, case R of
+             {ok, _} -> R;
+             {_Class, Reason} -> {error, Reason}
+         end} || {N, R} <- lists:zip(Nodes, Results)].
 
 %% Dump names contain the node name, so paths must be updated
 -spec node_name_changed() -> ok.

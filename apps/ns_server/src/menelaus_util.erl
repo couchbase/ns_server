@@ -77,6 +77,7 @@
          assert_is_79/0,
          assert_is_85/0,
          assert_is_85/1,
+         assert_is_ponyo/0,
          assert_config_profile_flag/1,
          assert_not_config_profile_flag/1,
          choose_node_consistently/2,
@@ -822,6 +823,9 @@ assert_is_85(ParamName) ->
            [param_error_prefix(ParamName),
             io_lib:format("the cluster to be fully ~s",
                            [?version_string(?VERSION_85)])]).
+
+assert_is_ponyo() ->
+    assert_cluster_version(fun cluster_compat_mode:is_cluster_ponyo/0).
 
 assert_cluster_version(Fun) ->
     assert(

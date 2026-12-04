@@ -37,6 +37,8 @@
 
          handle_reset_alerts/1,
 
+         handle_get_crash_dump_dirs/1,
+
          handle_settings_stats/1,
          handle_settings_stats_post/1,
 
@@ -2048,6 +2050,24 @@ handle_settings_data_service_post(Req) ->
                          ?MAX_NUM_REPLICAS, _),
        validator:no_duplicate_keys(_),
        validator:unsupported(_)]).
+
+handle_get_crash_dump_dirs(Req) ->
+    menelaus_util:assert_is_ponyo(),
+    NodeHostnames = menelaus_web_node:get_hostnames(Req, any),
+    Dirs = maps:from_list(
+             crash_dump_mgr:get_effective_dirs(
+               [N || {N, _} <- NodeHostnames])),
+    reply_json(Req, [{[{hostname, Hostname} |
+                       crash_dump_dir_json(maps:get(N, Dirs))]}
+                     || {N, Hostname} <- NodeHostnames]).
+
+%% Omitted while not known yet, as in the node info
+crash_dump_dir_json({ok, undefined}) ->
+    [];
+crash_dump_dir_json({ok, Dir}) ->
+    [{crashDumpDir, unicode:characters_to_binary(Dir)}];
+crash_dump_dir_json({error, Reason}) ->
+    [{error, iolist_to_binary(io_lib:format("~p", [Reason]))}].
 
 with_hostnames(Problems) ->
     Config = ns_config:latest(),

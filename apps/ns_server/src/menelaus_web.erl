@@ -442,6 +442,9 @@ get_action(Req, {AppRoot, IsSSL, Plugins}, Path, PathTokens) ->
                      fun menelaus_web_alerts_srv:handle_settings_alerts_limits_get/1};
                 ["settings", "stats"] ->
                     {{[settings], read}, fun menelaus_web_settings:handle_settings_stats/1};
+                ["settings", "crashDumpDirs"] ->
+                    {{[admin, settings], read},
+                     fun menelaus_web_settings:handle_get_crash_dump_dirs/1};
                 ["internal", "settings", "telemetry" | PathRest] ->
                     {{[admin, settings, telemetry], read},
                      fun menelaus_web_telemetry:handle_get_settings/2,

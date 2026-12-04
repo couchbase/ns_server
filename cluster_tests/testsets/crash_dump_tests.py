@@ -200,6 +200,8 @@ class CrashDumpTests(testlib.BaseTestSet):
                 == expected[node.hostname()],
                 sleep_time=0.5, attempts=20,
                 msg=f'wait for effective crash dump directory on {node}')
+        r = testlib.get_succ(self.cluster, '/settings/crashDumpDirs').json()
+        testlib.assert_eq({d['hostname']: d.get(KEY) for d in r}, expected)
 
     def wait_for_saved_location(self, expected):
         expected_text = f'<<"{self.dir}">>' if expected else 'none'
