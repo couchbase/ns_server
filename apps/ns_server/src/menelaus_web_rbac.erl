@@ -434,7 +434,7 @@ security_filter(Req) ->
             pipes:filter(fun (_) -> true end);
         false ->
             %% Filter out security related roles.
-            SecurityRoles = get_security_roles(),
+            SecurityRoles = get_roles_of_type(security),
             pipes:filterfold(
               fun (User, Cache) ->
                   {Res, NewCache} = has_role(User, SecurityRoles, Cache),
@@ -448,7 +448,7 @@ user_admin_filter(Req) ->
         true ->
             pipes:filter(fun (_) -> true end);
         false ->
-            UserAdminRoles = get_user_admin_roles(),
+            UserAdminRoles = get_roles_of_type(user_admin),
             pipes:filterfold(
               fun (User, Cache) ->
                       {Res, NewCache} = has_role(User, UserAdminRoles, Cache),
@@ -574,12 +574,11 @@ handle_get_user(Domain, UserId, Req) ->
                 false ->
                     reply_unknown_user_error(Req);
                 true ->
-                    Roles = menelaus_users:get_roles(Identity),
-                    verify_security_roles_access(Req, ?SECURITY_READ, Roles),
-                    Permission = get_domain_access_permission(read,
-                                                              DomainAtom),
-                    verify_security_roles_access(Req, Permission, Roles),
-                    verify_user_admin_roles_access(Req, read, Roles),
+                    verify_roles_access(
+                      Req,
+                      [{?SECURITY_READ, security} |
+                       user_admin_roles_checks(read)],
+                      ?cut(menelaus_users:get_roles(Identity))),
                     ns_audit:rbac_info_retrieved(Req, users),
                     menelaus_util:reply_json(Req, get_user_json(Identity))
             end
@@ -1110,8 +1109,8 @@ handle_patch_user(UserId, Req) ->
                     reply_unknown_user_error(Req);
                 true ->
                     verify_domain_access(Req, Identity, write),
-                    Roles = menelaus_users:get_roles(Identity),
-                    verify_user_admin_roles_access(Req, write, Roles),
+                    verify_user_admin_roles_access(
+                      Req, write, ?cut(menelaus_users:get_roles(Identity))),
                     handle_patch_user_with_identity(Req, Identity,
                                                     patch_user_validators())
             end;
@@ -1172,16 +1171,14 @@ put_user_validators(Req, GetUserIdFun, GroupCheckFun, ValidatePassword,
      validate_user_groups(groups, GroupCheckFun, Req, _),
      validator:default(roles, [], _),
      validate_roles(roles, CompatVer, DoingRestore, _)] ++
-        [validator_verify_security_roles_access(
-       roles, Req, ?LOCAL_WRITE, ExtraRolesFun, _) || not DoingRestore] ++
     [validator:valid_in_enterprise_only(locked, _),
      validator:valid_in_enterprise_only(temporaryPassword, _)] ++
         %% If there's a security role and a restore isn't being done then
         %% adequate permission is required. If a restore is being done then
         %% any security role will be skipped.
         [validator_verify_security_roles_access(
-           roles, Req, ?SECURITY_WRITE, ExtraRolesFun, _) || not DoingRestore]
-        ++
+           roles, Req, [?LOCAL_WRITE, ?SECURITY_WRITE], ExtraRolesFun, _)
+         || not DoingRestore] ++
         [validate_locked(GetUserIdFun, _) || Is79] ++
         [validate_password(_) || ValidatePassword] ++
         [validator:boolean(temporaryPassword, _)
@@ -1362,51 +1359,76 @@ do_store_service_roles(ServiceId, Props, Req) ->
     ?log_debug("Service roles updated for ~p.", [ServiceId]),
     Reason.
 
-validator_verify_security_roles_access(RolesName, Req, Permission,
+validator_verify_security_roles_access(RolesName, Req, Permissions,
                                        ExtraRolesFun, State) ->
-    ExtraRoles = ExtraRolesFun(State),
     validator:validate(
       %% If there are no 'roles' in the request then the following will
-      %% not get called. As a result "ExtraRoles" will not be verified.
+      %% not get called. As a result the extra roles will not be verified.
       fun (Roles) ->
-          AllRoles = lists:usort(Roles ++ ExtraRoles),
-          verify_security_roles_access(Req, Permission, AllRoles),
-          verify_user_admin_roles_access(Req, write, AllRoles)
+          verify_roles_access(
+            Req, [{P, security} || P <- Permissions] ++
+                user_admin_roles_checks(write),
+            ?cut(lists:usort(Roles ++ ExtraRolesFun(State))))
       end, RolesName, State).
 
 %% If any of the roles are "security roles" ensure the request has the
 %% specified permission.
-verify_security_roles_access(Req, Permission, Roles) ->
-    case overlap(Roles, get_security_roles()) of
-        true ->
-            menelaus_util:require_permission(Req, Permission);
-        false ->
-            ok
-    end.
+verify_security_roles_access(Req, Permission, RolesFun) ->
+    verify_roles_access(Req, [{Permission, security}], RolesFun).
 
-verify_user_admin_roles_access(Req, Access, Roles) ->
-    case cluster_compat_mode:is_cluster_80() andalso
-         overlap(Roles, get_user_admin_roles()) of
+%% If any of the roles are "user admin roles" ensure the request has the
+%% user admin permission for the specified access.
+verify_user_admin_roles_access(Req, Access, RolesFun) ->
+    verify_roles_access(Req, user_admin_roles_checks(Access), RolesFun).
+
+user_admin_roles_checks(Access) ->
+    case cluster_compat_mode:is_cluster_80() of
         true ->
             Permission = case Access of
                              read -> ?USER_ADMIN_READ;
                              write -> ?USER_ADMIN_WRITE
                          end,
-            menelaus_util:require_permission(Req, Permission);
+            [{Permission, user_admin}];
         false ->
-            ok
+            []
+    end.
+
+%% Performs the checks in order. For each check {Permission, RolesType}:
+%% if any of the roles are of RolesType, ensure the request has Permission.
+%% RolesFun returns the roles. It is called at most once, and only if the
+%% request lacks some of the permissions, since otherwise the checks pass
+%% regardless of the roles. This avoids computing roles when it's not needed,
+%% which matters because it can be expensive: for example, the roles of an
+%% external user include the ones that come from LDAP groups, which requires
+%% querying LDAP.
+verify_roles_access(Req, Checks, RolesFun) ->
+    case [C || {Permission, _} = C <- Checks,
+               not menelaus_auth:has_permission(Permission, Req)] of
+        [] ->
+            ok;
+        MissingChecks ->
+            Roles = RolesFun(),
+            lists:foreach(
+              fun ({Permission, RolesType}) ->
+                      case overlap(Roles, get_roles_of_type(RolesType)) of
+                          true ->
+                              menelaus_util:require_permission(Req,
+                                                               Permission);
+                          false ->
+                              ok
+                      end
+              end, MissingChecks)
     end.
 
 overlap(List1, List2) ->
     lists:any(fun (V) -> lists:member(V, List1) end, List2).
 
-get_security_roles() ->
-    [R || {R, _} <- menelaus_roles:get_security_roles(
-                      ns_bucket:get_snapshot(all, [collections, uuid]))].
-
-get_user_admin_roles() ->
-    [R || {R, _} <- menelaus_roles:get_user_admin_roles(
-                      ns_bucket:get_snapshot(all, [collections, uuid]))].
+get_roles_of_type(security) ->
+    get_roles_of_type(fun menelaus_roles:get_security_roles/1);
+get_roles_of_type(user_admin) ->
+    get_roles_of_type(fun menelaus_roles:get_user_admin_roles/1);
+get_roles_of_type(GetRoles) when is_function(GetRoles, 1) ->
+    [R || {R, _} <- GetRoles(ns_bucket:get_snapshot(all, [collections, uuid]))].
 
 verify_domain_access(Req, {_UserId, Domain}, Access)
   when Domain =:= local orelse Domain =:= external ->
@@ -1460,13 +1482,11 @@ handle_delete_user(Domain, UserId, Req) ->
             reply_unknown_domain_error(Req);
         T ->
             Identity = {UserId, T},
-            Roles =  menelaus_users:get_roles(Identity),
-            verify_security_roles_access(Req, ?SECURITY_WRITE, Roles),
-            Permission = get_domain_access_permission(write,
-                                                      domain_to_atom(Domain)),
-            verify_security_roles_access(Req, Permission, Roles),
             verify_domain_access(Req, Identity, write),
-            verify_user_admin_roles_access(Req, write, Roles),
+            verify_roles_access(
+              Req,
+              [{?SECURITY_WRITE, security} | user_admin_roles_checks(write)],
+              ?cut(menelaus_users:get_roles(Identity))),
 
             case menelaus_users:delete_user(Identity) of
                 {commit, _} ->
@@ -2095,10 +2115,8 @@ put_group_validators(Req, GetGroupNameFun, DoingRestore, CompatVer) ->
     [validator:touch(description, _),
      validator:required(roles, _),
      validate_roles(roles, CompatVer, DoingRestore, _),
-     validator_verify_security_roles_access(roles, Req, ?SECURITY_WRITE,
-                                            ExtraRolesFun, _),
-     validator_verify_security_roles_access(roles, Req, ?LOCAL_WRITE,
-                                            ExtraRolesFun, _),
+     validator_verify_security_roles_access(
+       roles, Req, [?SECURITY_WRITE, ?LOCAL_WRITE], ExtraRolesFun, _),
      validate_ldap_ref(ldap_group_ref, _)] ++
     %% Don't validate ldap access when doing a restore. If the user doesn't
     %% have permissions the restore will skip the group.
@@ -2141,7 +2159,7 @@ maybe_store_group_check_security_role(GroupId, Props, CanOverwrite, CompatVer,
     UniqueRoles = lists:usort(NewRoles),
     %% Ensure the request has permission to restore all the roles in
     %% the group
-    HasSecurityRole = overlap(UniqueRoles, get_security_roles()),
+    HasSecurityRole = overlap(UniqueRoles, get_roles_of_type(security)),
     HasWriteAuth = menelaus_auth:has_permission(?SECURITY_WRITE, Req),
     case {HasSecurityRole, HasWriteAuth} of
         {true, false} ->
@@ -2198,7 +2216,7 @@ reply({error, too_many}, Req) ->
 handle_delete_group(GroupId, Req) ->
     assert_groups_and_ldap_enabled(),
     verify_security_roles_access(
-      Req, ?SECURITY_WRITE, menelaus_users:get_group_roles(GroupId)),
+      Req, ?SECURITY_WRITE, ?cut(menelaus_users:get_group_roles(GroupId))),
     verify_ldap_access(Req, menelaus_users:has_group_ldap_ref(GroupId)),
 
     case menelaus_users:delete_group(GroupId) of
@@ -2309,7 +2327,8 @@ handle_get_group(GroupId, Req) ->
             menelaus_util:reply_json(Req, <<"Unknown group.">>, 404);
         true ->
             verify_security_roles_access(
-              Req, ?SECURITY_READ, menelaus_users:get_group_roles(GroupId)),
+              Req, ?SECURITY_READ,
+              ?cut(menelaus_users:get_group_roles(GroupId))),
             ns_audit:rbac_info_retrieved(Req, groups),
             menelaus_util:reply_json(Req, get_group_json(GroupId))
     end.
@@ -2931,7 +2950,7 @@ handle_backup_restore_validated(Req, Params) ->
         lists:foldl(
           fun ({Identity, UserProps} = User, {Keep, Remove}) ->
                   Roles = proplists:get_value(roles, UserProps),
-                  case overlap(Roles, get_security_roles()) of
+                  case overlap(Roles, get_roles_of_type(security)) of
                       true ->
                           %% A security-role is being restore...
                           case menelaus_auth:has_permission(?SECURITY_WRITE,
@@ -2946,7 +2965,7 @@ handle_backup_restore_validated(Req, Params) ->
                           end;
                       false ->
                           %% Not a security-role being restored.
-                          case overlap(Roles, get_user_admin_roles()) of
+                          case overlap(Roles, get_roles_of_type(user_admin)) of
                               true ->
                                   %% A user admin role is being restored...
                                   case menelaus_auth:has_permission(

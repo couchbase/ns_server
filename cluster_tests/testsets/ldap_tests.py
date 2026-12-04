@@ -6,7 +6,9 @@
 # file, in accordance with the Business Source License, use of this software
 # will be governed by the Apache License, Version 2.0, included in the file
 # licenses/APL2.txt.
+import socket
 import sys
+import threading
 
 import testlib
 from ldap_test import LdapServer
@@ -71,11 +73,11 @@ class LdapTests(testlib.BaseTestSet):
             self.cluster, f'/settings/rbac/users/external/{LdapTests.user}')
         testlib.ensure_deleted(
             self.cluster, f'/settings/rbac/users/external/{LdapTests.user1}')
+        testlib.ensure_deleted(
+            self.cluster, f'/settings/rbac/groups/{LdapTests.group}')
 
 
     def teardown(self):
-        testlib.ensure_deleted(
-            self.cluster, f'/settings/rbac/groups/{LdapTests.group}')
         self.server.stop()
 
 
@@ -267,6 +269,155 @@ class LdapTests(testlib.BaseTestSet):
         testlib.get_fail(self.cluster, '/whoami', 401,
                          auth=('wrong_username@users.example.com',
                                LdapTests.user_password))
+
+
+    def user_changes_dont_query_ldap_test(self):
+        # Roles of the user being created, updated or deleted are only needed
+        # to verify that the requester is allowed to manage this user. Full
+        # Admin is allowed to manage any user, so LDAP shouldn't be queried
+        # for the user's groups, even if LDAP authorization is enabled.
+        user = 'ldap_lookup_free_user'
+        user_path = f'/settings/rbac/users/external/{user}'
+        # roles_cache renews the roles of external users who logged in
+        # earlier (e.g. in other tests) on any ldap settings or user change,
+        # which queries LDAP regardless of the code under test
+        for node in self.cluster.connected_nodes:
+            testlib.diag_eval(
+                node,
+                'ok = active_cache:flush(roles_cache), '
+                'ok = active_cache:flush('
+                '{roles_cache, ns_node_disco:couchdb_node()}).')
+        with LdapConnectionCounter() as ldap, \
+             local_user(self.cluster, 'user_admin_external') as user_admin:
+            settings = {'authenticationEnabled': 'true',
+                        'authorizationEnabled': 'true',
+                        'hosts': '127.0.0.1',
+                        'port': ldap.port,
+                        'encryption': 'None',
+                        'bindDN': LdapTests.admin_dn,
+                        'bindPass': LdapTests.admin_password,
+                        'userDNMapping':
+                        '{"query":"ou=users,dc=example,dc=com??one?(cn=%u)"}',
+                        'groupsQuery':
+                        'ou=groups,dc=example,dc=com??one?(member=%D)'}
+            testlib.post_succ(self.cluster, '/settings/ldap', data=settings)
+            try:
+                testlib.delete_fail(self.cluster, user_path, 404)
+                testlib.put_succ(self.cluster, user_path,
+                                 data={'roles': 'ro_admin'})
+                testlib.put_succ(self.cluster, user_path,
+                                 data={'roles': 'admin'})
+                testlib.delete_succ(self.cluster, user_path)
+                assert ldap.count == 0, \
+                    f'LDAP was queried {ldap.count} times'
+
+                # Make sure the check above is meaningful: a less privileged
+                # admin needs the user's LDAP groups to be checked, so it
+                # should reach the server
+                testlib.put_succ(self.cluster, user_path,
+                                 data={'roles': 'ro_admin'})
+                testlib.delete(self.cluster, user_path, auth=user_admin)
+                assert ldap.count > 0, 'LDAP was not queried'
+            finally:
+                testlib.delete_config_key(self.cluster, 'ldap_settings')
+                testlib.ensure_deleted(self.cluster, user_path)
+
+
+    def ldap_group_admin_protected_test(self):
+        # A user who is Full Admin via an LDAP group can't be updated or
+        # deleted by a less privileged admin (MB-65164)
+        user_path = f'/settings/rbac/users/external/{LdapTests.user}'
+        group_path = f'/settings/rbac/groups/{LdapTests.group}'
+        group_ref = f'cn={LdapTests.group},ou=groups,dc=example,dc=com'
+        settings = {'authenticationEnabled': 'true',
+                    'authorizationEnabled': 'true',
+                    'hosts': 'localhost',
+                    'port': LdapTests.port,
+                    'encryption': 'None',
+                    'bindDN': LdapTests.admin_dn,
+                    'bindPass': LdapTests.admin_password,
+                    'userDNMapping':
+                    '{"query":"ou=users,dc=example,dc=com??one?(cn=%u)"}',
+                    'groupsQuery':
+                    'ou=groups,dc=example,dc=com??one?(member=%D)'}
+        testlib.post_succ(self.cluster, '/settings/ldap', data=settings)
+        with local_user(self.cluster, 'user_admin_external') as user_admin:
+            testlib.put_succ(self.cluster, group_path,
+                             data={'ldap_group_ref': group_ref,
+                                   'roles': 'admin'})
+            testlib.put_succ(self.cluster, user_path,
+                             data={'roles': 'external_stats_reader'})
+            res = testlib.get_succ(self.cluster, '/whoami',
+                                   auth=(LdapTests.user,
+                                         LdapTests.user_password))
+            assert {'role': 'admin'} in res.json()['roles'], \
+                f'Unexpected roles: {res.json()["roles"]}'
+
+            testlib.put_fail(self.cluster, user_path, 403,
+                             data={'roles': 'external_stats_reader'},
+                             auth=user_admin)
+            testlib.delete_fail(self.cluster, user_path, 403, auth=user_admin)
+
+            # Make sure the failures above are caused by the role that comes
+            # from the LDAP group: once it is gone, the user can be managed
+            testlib.put_succ(self.cluster, group_path,
+                             data={'ldap_group_ref': group_ref,
+                                   'roles': 'ro_admin'})
+            testlib.put_succ(self.cluster, user_path,
+                             data={'roles': 'external_stats_reader'},
+                             auth=user_admin)
+            testlib.delete_succ(self.cluster, user_path, auth=user_admin)
+
+
+class local_user:
+    """Temporary local user with given roles, returns its credentials"""
+    def __init__(self, cluster, roles):
+        self.cluster = cluster
+        self.name = 'ldap_tests_' + testlib.random_str(8)
+        self.password = testlib.random_str(16)
+        self.roles = roles
+
+    def __enter__(self):
+        testlib.put_succ(self.cluster,
+                         f'/settings/rbac/users/local/{self.name}',
+                         data={'roles': self.roles,
+                               'password': self.password})
+        return (self.name, self.password)
+
+    def __exit__(self, *args):
+        testlib.ensure_deleted(self.cluster,
+                               f'/settings/rbac/users/local/{self.name}')
+
+
+class LdapConnectionCounter:
+    """Fake LDAP server that counts and immediately closes connections"""
+    def __init__(self):
+        self.count = 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.port = self.sock.getsockname()[1]
+
+    def __enter__(self):
+        self.sock.listen()
+        self.sock.settimeout(0.1)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self.stopped.set()
+        self.thread.join()
+        self.sock.close()
+
+    def _accept_loop(self):
+        while not self.stopped.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            self.count += 1
+            conn.close()
 
 
 def external_user_test(self, user, ldap_settings):
