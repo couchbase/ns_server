@@ -276,6 +276,8 @@ class LdapTests(testlib.BaseTestSet):
         # to verify that the requester is allowed to manage this user. Full
         # Admin is allowed to manage any user, so LDAP shouldn't be queried
         # for the user's groups, even if LDAP authorization is enabled.
+        # Deleting a non-existent user also doesn't need any roles, whoever
+        # the requester is.
         user = 'ldap_lookup_free_user'
         user_path = f'/settings/rbac/users/external/{user}'
         # roles_cache renews the roles of external users who logged in
@@ -303,6 +305,8 @@ class LdapTests(testlib.BaseTestSet):
             testlib.post_succ(self.cluster, '/settings/ldap', data=settings)
             try:
                 testlib.delete_fail(self.cluster, user_path, 404)
+                testlib.delete_fail(self.cluster, user_path, 404,
+                                    auth=user_admin)
                 testlib.put_succ(self.cluster, user_path,
                                  data={'roles': 'ro_admin'})
                 testlib.put_succ(self.cluster, user_path,

@@ -1483,26 +1483,34 @@ handle_delete_user(Domain, UserId, Req) ->
         T ->
             Identity = {UserId, T},
             verify_domain_access(Req, Identity, write),
-            verify_roles_access(
-              Req,
-              [{?SECURITY_WRITE, security} | user_admin_roles_checks(write)],
-              ?cut(menelaus_users:get_roles(Identity))),
-
-            case menelaus_users:delete_user(Identity) of
-                {commit, _} ->
-                    ns_audit:delete_user(Req, Identity),
-                    {_, SanitizedUserId} = ns_config_log:sanitize_value(
-                                             UserId,
-                                             [mask]),
-                    ?log_debug("User deleted ~p:~p, ~p.",
-                               [ns_config_log:tag_user_name(UserId), T,
-                                SanitizedUserId]),
-                    event_log:add_log(user_deleted, [{user, SanitizedUserId},
-                                                     {domain, T}]),
-                    reply_put_delete_users(Req);
-                {abort, {error, not_found}} ->
+            %% Deleting a non-existent user affects nobody, so there is no
+            %% need to compute (and possibly query LDAP for) its roles
+            case menelaus_users:user_exists(Identity) of
+                true ->
+                    do_delete_user(Identity, Req);
+                false ->
                     reply_unknown_user_error(Req)
             end
+    end.
+
+do_delete_user({UserId, T} = Identity, Req) ->
+    verify_roles_access(
+      Req, [{?SECURITY_WRITE, security} | user_admin_roles_checks(write)],
+      ?cut(menelaus_users:get_roles(Identity))),
+
+    case menelaus_users:delete_user(Identity) of
+        {commit, _} ->
+            ns_audit:delete_user(Req, Identity),
+            {_, SanitizedUserId} = ns_config_log:sanitize_value(UserId,
+                                                                [mask]),
+            ?log_debug("User deleted ~p:~p, ~p.",
+                       [ns_config_log:tag_user_name(UserId), T,
+                        SanitizedUserId]),
+            event_log:add_log(user_deleted, [{user, SanitizedUserId},
+                                             {domain, T}]),
+            reply_put_delete_users(Req);
+        {abort, {error, not_found}} ->
+            reply_unknown_user_error(Req)
     end.
 
 handle_delete_service_roles(ServiceName, Req) ->
