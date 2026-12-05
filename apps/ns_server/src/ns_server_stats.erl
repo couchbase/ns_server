@@ -1201,13 +1201,9 @@ cleanup_stale_epoch_histos() ->
     RV.
 
 stale_histo_epoch_cleaner() ->
-    erlang:register(system_stats_collector_stale_epoch_cleaner, self()),
-    stale_histo_epoch_cleaner_loop().
-
-stale_histo_epoch_cleaner_loop() ->
     cleanup_stale_epoch_histos(),
     timer:sleep(?EPOCH_DURATION * ?EPOCH_PRESERVE_COUNT * 1100),
-    stale_histo_epoch_cleaner_loop().
+    stale_histo_epoch_cleaner().
 
 spawn_ale_stats_collector() ->
     ns_pubsub:subscribe_link(
