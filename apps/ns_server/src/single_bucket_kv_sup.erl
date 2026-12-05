@@ -21,7 +21,7 @@ start_link(BucketName) ->
     Name = list_to_atom(atom_to_list(?MODULE) ++ "-" ++ BucketName),
     supervisor:start_link({local, Name}, ?MODULE, [BucketName]).
 
-child_specs(BucketName) ->
+child_specs(BucketName, DcpCountTable) ->
     [
      %% Since config replication (even to local nodes) is asynchronous, it's
      %% possible that when we try to start processes on couchdb node, it
@@ -39,7 +39,7 @@ child_specs(BucketName) ->
      {{dcp_sup, BucketName}, {dcp_sup, start_link, [BucketName]},
       permanent, infinity, supervisor, [dcp_sup]},
      {{dcp_replication_manager, BucketName},
-      {dcp_replication_manager, start_link, [BucketName]},
+      {dcp_replication_manager, start_link, [BucketName, DcpCountTable]},
       permanent, 1000, worker, []},
      {{replication_manager, BucketName},
       {replication_manager, start_link, [BucketName]},
@@ -55,10 +55,16 @@ child_specs(BucketName) ->
     ].
 
 init([BucketName]) ->
+    %% Own the DCP connection count here, so it survives
+    %% dcp_replication_manager restarts but goes with the bucket. This is
+    %% unfortunately necessary as we need this in the top-level supervisor for
+    %% dcp_replication_manager AND dcp_sup so that we can handle either of those
+    %% processes crashing individually and not leak the saved count.
+    DcpCountTable = ets:new(dcp_connection_count, [set, public]),
     {ok, {{one_for_one,
            misc:get_env_default(max_r, 3),
            misc:get_env_default(max_t, 10)},
-          child_specs(BucketName)}}.
+          child_specs(BucketName, DcpCountTable)}}.
 
 sync_config_to_couchdb_node() ->
     ?log_debug("Syncing config to couchdb node"),

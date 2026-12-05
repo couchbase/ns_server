@@ -176,12 +176,15 @@ handle_call(Command, _From, State) ->
     ?rebalance_warning("Unexpected handle_call(~p, ~p)", [Command, State]),
     {reply, refused, State}.
 
+-spec get_partitions(pid()) -> [vbucket_id()] | {error, term()}.
 get_partitions(Pid) ->
     try
         gen_server:call(Pid, get_partitions, infinity)
     catch
-        exit:{noproc, _} ->
-            not_running
+        exit:Reason ->
+            ?log_debug("Failed to get partitions from replicator ~p: ~p",
+                       [Pid, Reason]),
+            {error, Reason}
     end.
 
 setup_replication(Pid, Partitions) ->

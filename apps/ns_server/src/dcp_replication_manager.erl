@@ -19,11 +19,15 @@
 
 -include("ns_common.hrl").
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2,
          handle_info/2, terminate/2, code_change/3]).
 
--export([start_link/1,
+-export([start_link/2,
          get_actual_replications/1,
          set_desired_replications/2,
          get_replicator_pid/2,
@@ -32,17 +36,27 @@
          get_connection_for_partition/2]).
 
 -record(state, {bucket = undefined :: bucket_name(),
+                count_table :: ets:tid(),
                 connection_count = undefined :: undefined | pos_integer()}).
 
-start_link(Bucket) ->
+start_link(Bucket, CountTable) ->
     gen_server:start_link({local, server_name(Bucket)}, ?MODULE,
-                          Bucket, []).
+                          {Bucket, CountTable}, []).
 
 server_name(Bucket) ->
     list_to_atom(?MODULE_STRING ++ "-" ++ Bucket).
 
-init(Bucket) ->
-    {ok, #state{bucket = Bucket}}.
+init({Bucket, CountTable}) ->
+    %% Restore the applied count, as dcp_sup replicators outlive us
+    Count = case ets:lookup(CountTable, connection_count) of
+                [{connection_count, C}] ->
+                    C;
+                [] ->
+                    undefined
+            end,
+    {ok, #state{bucket = Bucket,
+                count_table = CountTable,
+                connection_count = Count}}.
 
 get_actual_replications(Bucket) ->
     %% Infinite timeout because this gen_server can be blocked essentially
@@ -82,7 +96,7 @@ set_desired_replications(Bucket, DesiredReps) ->
             {error, {setup_replications_failed, Bad}}
     end.
 
--spec get_connection_count(bucket_name()) -> pos_integer().
+-spec get_connection_count(bucket_name()) -> pos_integer() | undefined.
 get_connection_count(Bucket) ->
     %% Infinite timeout because this gen_server can be blocked essentially
     %% indefinitely for vbucket takeover
@@ -123,9 +137,13 @@ handle_call({manage_replicators, NeededNodes}, _From,
     dcp_sup:manage_replicators(Bucket, NeededNodes, NeededConnections),
     {reply, ok, State};
 handle_call(get_actual_replications, _From, #state{bucket = Bucket} = State) ->
+    %% Replicators might die between enumerating the supervisor's children and
+    %% enumerating their partitions so we filter
     Replicators =
-        [{Node, dcp_replicator:get_partitions(Pid)} ||
-            {Node, Pid, _, _} <- dcp_sup:get_children(Bucket)],
+        [{Node, Partitions} ||
+            {Node, Pid, _, _} <- dcp_sup:get_children(Bucket),
+            Partitions <- [dcp_replicator:get_partitions(Pid)],
+            is_list(Partitions)],
     Folded = lists:foldl(
                fun({_Node, _Partitions} = This, Acc) ->
                        misc:merge_proplists(
@@ -145,10 +163,15 @@ handle_call(get_actual_replications, _From, #state{bucket = Bucket} = State) ->
 handle_call({get_replicator_pid, Partition}, _From,
             #state{bucket = Bucket} = State) ->
     ChildrenTail =
-        lists:dropwhile(fun ({_, Pid, _, _}) ->
-                                not lists:member(Partition,
-                                                 dcp_replicator:get_partitions(Pid))
-                        end, dcp_sup:get_children(Bucket)),
+        lists:dropwhile(
+          fun ({_, Pid, _, _}) ->
+                  case dcp_replicator:get_partitions(Pid) of
+                      {error, _} ->
+                          true;
+                      Partitions ->
+                          not lists:member(Partition, Partitions)
+                  end
+          end, dcp_sup:get_children(Bucket)),
     RV = case ChildrenTail of
              [{_, Pid, _, _} | _] ->
                  Pid;
@@ -159,6 +182,28 @@ handle_call({get_replicator_pid, Partition}, _From,
 handle_call(get_connection_count, _From,
             #state{connection_count = Count} = State) ->
     {reply, Count, State};
-handle_call({set_connection_count, NewCount}, _From, State)
+handle_call({set_connection_count, NewCount}, _From,
+            #state{count_table = CountTable} = State)
   when is_integer(NewCount) ->
+    true = ets:insert(CountTable, {connection_count, NewCount}),
     {reply, ok, State#state{connection_count = NewCount}}.
+
+-ifdef(TEST).
+connection_count_survives_restart_test() ->
+    Bucket = "connection_count_survives_restart_test",
+    CountTable = ets:new(dcp_connection_count, [set, public]),
+    try
+        {ok, Pid1} = start_link(Bucket, CountTable),
+        unlink(Pid1),
+        ?assertEqual(undefined, get_connection_count(Bucket)),
+        ok = set_connection_count(Bucket, 4),
+        ok = gen_server:stop(Pid1),
+
+        {ok, Pid2} = start_link(Bucket, CountTable),
+        unlink(Pid2),
+        ?assertEqual(4, get_connection_count(Bucket)),
+        ok = gen_server:stop(Pid2)
+    after
+        ets:delete(CountTable)
+    end.
+-endif.

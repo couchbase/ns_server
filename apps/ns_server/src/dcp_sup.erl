@@ -18,7 +18,7 @@
 -export([start_link/1, init/1]).
 
 -export([get_children/1, manage_replicators/3, nuke/1,
-         foreach_connection/2, connection_iterator_list/1]).
+         connection_iterator_list/1]).
 -export([get_replication_features/0]).
 
 start_link(Bucket) ->
@@ -49,34 +49,21 @@ build_child_spec(Bucket, {ProducerNode, RepFeatures, ConnNum} = ChildId) ->
       type => worker,
       modules => [dcp_replicator]}.
 
-start_replicator(Bucket, {ProducerNode, RepFeatures}, ConnectionCount) ->
-    ?log_debug("Starting ~p DCP replications from ~p for bucket ~p "
+start_replicator(Bucket, {ProducerNode, RepFeatures, ConnNum} = ChildId) ->
+    ?log_debug("Starting DCP replication ~p from ~p for bucket ~p "
                "(Features = ~p)",
-               [ConnectionCount, ProducerNode, Bucket, RepFeatures]),
+               [ConnNum, ProducerNode, Bucket, RepFeatures]),
+    case supervisor:start_child(server_name(Bucket),
+                                build_child_spec(Bucket, ChildId)) of
+        {ok, _} -> ok;
+        {ok, _, _} -> ok
+    end.
 
-    foreach_connection(
-      ConnectionCount,
-      fun(ConnNum) ->
-              ChildID = {ProducerNode, RepFeatures, ConnNum},
-              case supervisor:start_child(server_name(Bucket),
-                                          build_child_spec(Bucket, ChildID)) of
-                  {ok, _} -> ok;
-                  {ok, _, _} -> ok
-              end
-      end).
-
-kill_replicator(Bucket, {ProducerNode, RepFeatures} = _ChildId,
-                ConnectionCount) ->
-    ?log_debug("Going to stop ~p DCP replications from ~p for bucket ~p "
+kill_replicator(Bucket, {ProducerNode, RepFeatures, ConnNum} = ChildId) ->
+    ?log_debug("Going to stop DCP replication ~p from ~p for bucket ~p "
                "(Features = ~p)",
-               [ConnectionCount, ProducerNode, Bucket, RepFeatures]),
-
-    foreach_connection(
-      ConnectionCount,
-      fun(ConnNum) ->
-              ChildID = {ProducerNode, RepFeatures, ConnNum},
-              _ = supervisor:terminate_child(server_name(Bucket), ChildID)
-      end),
+               [ConnNum, ProducerNode, Bucket, RepFeatures]),
+    _ = supervisor:terminate_child(server_name(Bucket), ChildId),
     ok.
 
 %% Replicators need to negotiate features while opening DCP connections
@@ -109,21 +96,20 @@ get_replication_features() ->
     misc:canonical_proplist(FeatureSet).
 
 manage_replicators(Bucket, NeededNodes, NeededConnections) ->
-    CurrNodes =
-        [{Node, RepFeatures} ||
-            {{Node, RepFeatures, _}, _C, _T, _M} <-
-                supervisor:which_children(server_name(Bucket))],
+    CurrIds = [Id || {Id, _C, _T, _M} <-
+                         supervisor:which_children(server_name(Bucket))],
 
+    %% Compare per connection to catch an individual connection dying
     RepFeatures = get_replication_features(),
-    ExpectedNodes = [{Node, RepFeatures} || Node <- NeededNodes],
+    ExpectedIds =
+        [{Node, RepFeatures, ConnNum} ||
+            Node <- NeededNodes,
+            ConnNum <- connection_iterator_list(NeededConnections)],
 
-    %% CurrNodes includes entries for each connection, so we have to remove the
-    %% duplicates to find those that we should kill.
-    ToKill = lists:uniq(CurrNodes) -- ExpectedNodes,
-
-    [kill_replicator(Bucket, CurrId, NeededConnections) || CurrId <- ToKill],
-    [start_replicator(Bucket, NewId, NeededConnections) ||
-        NewId <- ExpectedNodes -- CurrNodes].
+    lists:foreach(fun (Id) -> kill_replicator(Bucket, Id) end,
+                  CurrIds -- ExpectedIds),
+    lists:foreach(fun (Id) -> start_replicator(Bucket, Id) end,
+                  ExpectedIds -- CurrIds).
 
 nuke(Bucket) ->
     Children = try get_children(Bucket) of
@@ -146,16 +132,6 @@ nuke(Bucket) ->
       infinity),
 
     ok.
-
--spec foreach_connection(pos_integer(), fun((integer()) -> any())) -> any().
-%% @doc Iterate over the connections that this dcp_replication_manager knows
-%% about. This is executed in the context of the caller, although a call may
-%% be made to dcp_connection_manager to fetch the connection count.
-foreach_connection(ConnectionCount, Fun) when is_integer(ConnectionCount) ->
-    lists:foreach(
-        fun(ConnNum) ->
-            Fun(ConnNum)
-        end, connection_iterator_list(ConnectionCount)).
 
 -spec connection_iterator_list(pos_integer()) -> list().
 %% @doc A list of the connection numbers between nodes for use when iterating
