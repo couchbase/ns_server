@@ -985,6 +985,26 @@ class UsersTestSet(testlib.BaseTestSet):
             testlib.put_fail(self.cluster,
                              '/settings/rbac/users/local/wontgetcreated',
                              403, data=data, auth=(user, password))
+
+            # The cluster admin cannot replace the full-admin credentials
+            new_creds = {'username': testlib.random_str(10),
+                         'password': testlib.random_str(10)}
+            testlib.post_fail(self.cluster, '/settings/web', 403,
+                              data={'port': 'SAME', **new_creds},
+                              auth=(user, password))
+            r = testlib.post_fail(self.cluster, '/clusterInit', 400,
+                                  data={'port': 'SAME', **new_creds},
+                                  auth=(user, password))
+            testlib.assert_in('already initialized', r.text)
+            testlib.get_fail(self.cluster, '/pools/default', 401,
+                             auth=tuple(new_creds.values()))
+            testlib.get_succ(self.cluster, '/settings/rbac/users')
+
+            # The full admin still can
+            admin_user, admin_password = self.cluster.auth
+            testlib.post_succ(self.cluster, '/settings/web',
+                              data={'port': 'SAME', 'username': admin_user,
+                                    'password': admin_password})
         finally:
             # Delete the created user
             delete_user(self.cluster, 'local', user)
