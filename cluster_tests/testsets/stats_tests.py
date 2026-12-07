@@ -13,9 +13,11 @@ import sys
 from pprint import pprint
 import requests
 import os
+import urllib.parse
 
 from testlib.test_tag_decorator import tag, Tag
 from testlib.util import Service
+from testsets.users_tests import put_user
 
 
 class StatsRangeAPITests(testlib.BaseTestSet):
@@ -293,6 +295,169 @@ class StatsRangeAPITests(testlib.BaseTestSet):
         r = testlib.get_succ(self.cluster, '/metrics')
         for stat in expected_stats:
             assert stat in r.text, f'"{stat}" is missing from /metrics results'
+
+
+class StatsRangeAPIInjectionTests(testlib.BaseTestSet):
+    """
+    The range API builds PromQL from user supplied label names, label values
+    and metric names and then adds the caller's permission filter (e.g.
+    bucket=~`b1`) to every selector. None of those user supplied strings
+    should be able to change the structure of the query: otherwise a user
+    with stats permissions for one bucket can read stats of all buckets
+    (MB-75917).
+    """
+
+    allowed_bucket = 'statsAllowedBucket'
+    other_bucket = 'statsOtherBucket'
+    # Any per-bucket stat that is reported for every bucket would do
+    stat = 'kv_mem_used_bytes'
+
+    @staticmethod
+    def requirements():
+        # bucket_admin role is not available in Community edition
+        return testlib.ClusterRequirements(
+            edition='Enterprise',
+            min_num_nodes=1,
+            num_vbuckets=16,
+            buckets=[{'name': StatsRangeAPIInjectionTests.allowed_bucket,
+                      'ramQuota': 100},
+                     {'name': StatsRangeAPIInjectionTests.other_bucket,
+                      'ramQuota': 100}])
+
+    def setup(self):
+        self.user = 'stats_bucket_admin_' + testlib.random_str(8)
+        self.password = testlib.random_str(16)
+        put_user(self.cluster, 'local', self.user, password=self.password,
+                 roles=f'bucket_admin[{self.allowed_bucket}]')
+
+        # Make sure the stat is there for both buckets, otherwise tests
+        # that check that the other bucket's stats don't leak are useless
+        def stat_is_reported_for_both_buckets():
+            res = range_api_get_full(self.cluster, self.stat)
+            return buckets_in(res['data']) == {self.allowed_bucket,
+                                               self.other_bucket}
+        testlib.poll_for_condition(stat_is_reported_for_both_buckets,
+                                   sleep_time=1, timeout=120, verbose=True,
+                                   msg=f'waiting for {self.stat} to be '
+                                       f'reported for both buckets')
+
+    def teardown(self):
+        testlib.ensure_deleted(self.cluster,
+                               f'/settings/rbac/users/local/{self.user}')
+
+    def auth(self):
+        return (self.user, self.password)
+
+    # Not an injection test, but it shows that the permission filter works,
+    # so if the following tests don't see the other bucket's stats, it is
+    # because the filter was not dropped
+    def permission_filter_test(self):
+        res = range_api_get_full(self.cluster, self.stat, auth=self.auth())
+        assert_no_errors(res)
+        testlib.assert_eq(buckets_in(res['data']), {self.allowed_bucket})
+
+    # Without proper quoting this value would terminate the selector early
+    # and add another selector with no permission filter:
+    # {name=`stat`,l1=`x`} or {name=`stat`} or {l1=`y`,bucket=~`b1`}
+    def invalid_label_values(self):
+        return [f'x`}} or {{name=`{self.stat}`}} or {{l1=`y',
+                'x`', 'x\n', 'x\x00', 'x\x7f']
+
+    def invalid_label_value_post_test(self):
+        # The JSON decoder drops \u0000, so NUL never reaches the server in
+        # a POST body (it is tested via GET)
+        for v in [v for v in self.invalid_label_values() if '\x00' not in v]:
+            for op, val in [('=', v), ('!=', v), ('=~', v), ('!~', v),
+                            ('any', [v]), ('not_any', ['y', v])]:
+                req = [{'metric': [{'label': 'name', 'value': self.stat},
+                                   {'label': 'l1', 'operator': op,
+                                    'value': val}]}]
+                testlib.post_fail(self.cluster, '/pools/default/stats/range',
+                                  expected_code=400, json=req,
+                                  auth=self.auth())
+
+    def invalid_label_value_get_test(self):
+        for v in self.invalid_label_values():
+            testlib.get_fail(self.cluster, range_api_path(self.stat),
+                             expected_code=400, params={'l1': v},
+                             auth=self.auth())
+
+    def invalid_metric_name_get_test(self):
+        # Without proper quoting it would turn into
+        # {name=`stat`} or {name=`stat`,bucket=~`b1`}
+        injection = f'{self.stat}`}} or {{name=`{self.stat}'
+        for name in [injection, f'{self.stat}\n', '1stat', 'stat-1']:
+            testlib.get_fail(self.cluster, range_api_path(name),
+                             expected_code=400, auth=self.auth())
+
+    # Regex special characters must still be allowed in label values, and
+    # the permission filter must still apply to regex matchers
+    def regex_label_values_test(self):
+        req = [{'metric': [{'label': 'name', 'operator': '=~',
+                            'value': 'kv_mem_used.*'}]},
+               {'metric': [{'label': 'name', 'value': self.stat},
+                           {'label': 'bucket', 'operator': '=~',
+                            'value': '.*'}]},
+               {'metric': [{'label': 'name', 'value': self.stat},
+                           {'label': 'bucket', 'operator': '=~',
+                            'value': f'(?:{self.allowed_bucket}|'
+                                     f'{self.other_bucket})[\\w]{{0,3}}$'}]},
+               {'metric': [{'label': 'name', 'value': self.stat},
+                           {'label': 'bucket', 'operator': 'any',
+                            'value': [self.allowed_bucket,
+                                      self.other_bucket, 'a.b|c']}]},
+               {'metric': [{'label': 'name', 'value': self.stat},
+                           {'label': 'bucket',
+                            'value': self.other_bucket}]}]
+        r = testlib.post_succ(self.cluster, '/pools/default/stats/range',
+                              json=req, auth=self.auth())
+        res = r.json()
+        pprint(res)
+        testlib.assert_eq(len(res), len(req))
+        for r in res:
+            assert_no_errors(r)
+        for r in res[:-1]:
+            testlib.assert_eq(buckets_in(r['data']), {self.allowed_bucket})
+        testlib.assert_eq(buckets_in(res[-1]['data']), set())
+
+    # Label names can't be quoted in PromQL, so invalid names should be
+    # rejected
+    def invalid_label_name_test(self):
+        # Without validation it would turn into
+        # {name=`stat`,name=`stat`} or {l1=`x`,bucket=~`b1`}
+        injection = f'name=`{self.stat}`}} or {{l1'
+        for label in [injection, '1l', 'l-1', 'l 1', 'l1\n', '']:
+            req = [{'metric': [{'label': 'name', 'value': self.stat},
+                               {'label': label, 'value': 'x'}]}]
+            testlib.post_fail(self.cluster, '/pools/default/stats/range',
+                              expected_code=400, json=req, auth=self.auth())
+            # Empty qs key is ignored by qs parser, so it can't be tested
+            # via GET
+            if label != '':
+                testlib.get_fail(self.cluster,
+                                 range_api_path(self.stat), expected_code=400,
+                                 params={label: 'x'}, auth=self.auth())
+
+
+def range_api_path(stat):
+    return f'/pools/default/stats/range/{urllib.parse.quote(stat, safe="")}'
+
+
+def range_api_get_full(cluster, stat, params={}, **kwargs):
+    r = testlib.get_succ(cluster, range_api_path(stat), params=params,
+                         **kwargs)
+    r = r.json()
+    print('stats res: ')
+    pprint(r)
+    return r
+
+
+def buckets_in(data):
+    return {d['metric']['bucket'] for d in data if 'bucket' in d['metric']}
+
+
+def assert_no_errors(res):
+    assert res['errors'] == [], f'unexpected errors: {res["errors"]}'
 
 
 def range_api_get(cluster, stat, params={}):
