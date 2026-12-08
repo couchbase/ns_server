@@ -715,36 +715,43 @@ class SamlTests(testlib.BaseTestSet):
                              rolesAttribute='roles',
                              rolesAttributeSep=';',
                              rolesFilterRE='analytics.*') as IDP:
-            identity = idp_test_user_attrs.copy()
-            identity["uid"] = "testuser2" # so we don't have such user in cb
-            identity["groups"] = "test1, admingroup, test2, fakegroup1, "\
-                                 "test3, fakegroup2"
-            identity["roles"] = "unknown"
-            binding_out, destination = \
-                IDP.pick_binding("assertion_consumer_service",
-                                 bindings=[BINDING_HTTP_POST],
-                                 entity_id=sp_entity_id)
+            filter_hint = 'Role ui_access was supplied by the IdP but was ' \
+                          'excluded by rolesFilterRE. '
+            for roles, hint in [('unknown', ''),
+                                ('unknown;ui_access', filter_hint)]:
+                identity = idp_test_user_attrs.copy()
+                # so we don't have such user in cb
+                identity["uid"] = "testuser2"
+                identity["groups"] = "test1, admingroup, test2, " \
+                                     "fakegroup1, test3, fakegroup2"
+                identity["roles"] = roles
+                binding_out, destination = \
+                    IDP.pick_binding("assertion_consumer_service",
+                                     bindings=[BINDING_HTTP_POST],
+                                     entity_id=sp_entity_id)
 
-            response = IDP.create_authn_response(
-                         identity,
-                         None, # InResponseTo is missing cause it is
-                               # an unsolicited response
-                         destination,
-                         sp_entity_id=sp_entity_id,
-                         userid=idp_test_username,
-                         name_id=NameID(text=testlib.random_str(16)),
-                         sign_assertion=True,
-                         sign_response=True)
+                response = IDP.create_authn_response(
+                             identity,
+                             None, # InResponseTo is missing cause it is
+                                   # an unsolicited response
+                             destination,
+                             sp_entity_id=sp_entity_id,
+                             userid=idp_test_username,
+                             name_id=NameID(text=testlib.random_str(16)),
+                             sign_assertion=True,
+                             sign_response=True)
 
-            session = requests.Session()
-            r = post_saml_response(destination, response, session)
-            error_msg = catch_error_after_redirect(
-                self.cluster.connected_nodes[0], session, r)
-            expected = 'Access denied for user "testuser2": ' \
-                       'Insufficient Permissions. ' \
-                       'Extracted groups: fakegroup1, fakegroup2. ' \
-                       'Extracted roles: <empty>'
-            assert_eq(error_msg, expected)
+                session = requests.Session()
+                r = post_saml_response(destination, response, session)
+                error_msg = catch_error_after_redirect(
+                    self.cluster.connected_nodes[0], session, r)
+                expected = 'Access denied for user "testuser2": ' \
+                           'Insufficient Permissions. ' \
+                           'Ensure the user\'s roles include ' \
+                           '"Web Console Access" (ui_access). ' + hint + \
+                           'Extracted groups: fakegroup1, fakegroup2. ' \
+                           'Extracted roles: <empty>'
+                assert_eq(error_msg, expected)
 
 
     def metadata_with_invalid_signature_test(self):

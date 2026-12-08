@@ -1031,7 +1031,7 @@ handle_saml_assertion(Req, {ok, Assertion}, SSOOpts) ->
     NameID = Subject#esaml_subject.name,
     Username = extract_username(Assertion, SSOOpts),
     ExtraGroups = extract_groups(Assertion, SSOOpts),
-    ExtraRoles = extract_roles(Assertion, SSOOpts),
+    {ExtraRoles, FilteredOutRoles} = extract_roles(Assertion, SSOOpts),
     ClockSkew = proplists:get_value(clock_skew, SSOOpts),
     case is_list(Username) andalso length(Username) > 0 of
         true when NameID =/= undefined, length(NameID) > 0 ->
@@ -1070,7 +1070,9 @@ handle_saml_assertion(Req, {ok, Assertion}, SSOOpts) ->
                     ?log_debug("Access denied for SAML user \"~s\"",
                                [ns_config_log:tag_user_name(Username)]),
                     Msg = format_access_denied_error(Username, ExtraGroups,
-                                                     ExtraRoles, SSOOpts),
+                                                     ExtraRoles,
+                                                     FilteredOutRoles,
+                                                     SSOOpts),
                     redirect_to_ui_with_error(Req, Msg)
             end;
         true ->
@@ -1123,9 +1125,10 @@ extract_groups(Assertion, SSOOpts) ->
               end, Grps)
     end.
 
+%% Also returns the IdP roles dropped by rolesFilterRE, for diagnostics.
 extract_roles(Assertion, SSOOpts) ->
     case proplists:get_value(roles_attribute, SSOOpts) of
-        "" -> [];
+        "" -> {[], []};
         RolesAttr when is_list(RolesAttr) ->
             Attrs = Assertion#esaml_assertion.attributes,
             RolesAttrMapped = esaml:common_attrib_map(RolesAttr),
@@ -1133,12 +1136,12 @@ extract_roles(Assertion, SSOOpts) ->
             RSep = proplists:get_value(roles_attribute_sep, SSOOpts),
             Rls = lists:flatmap(string:lexemes(_, RSep), RolesAttrs),
             RoleRe = proplists:get_value(roles_filter_re, SSOOpts),
-            Filtered = lists:filter(
-                         fun (R) ->
-                             match == re:run(R, RoleRe,
-                                             [{capture, none},
-                                              notempty])
-                         end, Rls),
+            {Filtered, FilteredOut} =
+                lists:partition(
+                  fun (R) ->
+                      match == re:run(R, RoleRe,
+                                      [{capture, none}, notempty])
+                  end, Rls),
 
             ParsedRoles =
                 lists:filtermap(
@@ -1161,7 +1164,7 @@ extract_roles(Assertion, SSOOpts) ->
                   menelaus_roles:validate_roles(ParsedRoles),
               BadRoles /= [] andalso ?log_warning("ignoring invalid roles: ~p",
                                                   [BadRoles]),
-              GoodRoles
+              {GoodRoles, FilteredOut}
     end.
 
 redirect_to_ui_with_error(Req, Msg) ->
@@ -1170,10 +1173,21 @@ redirect_to_ui_with_error(Req, Msg) ->
     menelaus_util:reply_text(Req, <<"Redirecting...">>, 302,
                              [{"Location", Location}]).
 
-format_access_denied_error(Username, ExtraGroups, ExtraRoles, SSOOpts) ->
+format_access_denied_error(Username, ExtraGroups, ExtraRoles,
+                           FilteredOutRoles, SSOOpts) ->
     MainError = io_lib:format("Access denied for user \"~s\": "
                               "Insufficient Permissions",
                               [Username]),
+    Hint = "Ensure the user's roles include \"Web Console Access\" "
+           "(ui_access)",
+    %% Filters written before 8.5 typically don't let ui_access through
+    FilterHint =
+        case lists:member("ui_access",
+                          [string:trim(R) || R <- FilteredOutRoles]) of
+            true -> ["Role ui_access was supplied by the IdP but was "
+                     "excluded by rolesFilterRE"];
+            false -> []
+        end,
     GroupsInfo =
         case proplists:get_value(groups_attribute, SSOOpts) of
             "" -> [];
@@ -1195,4 +1209,5 @@ format_access_denied_error(Username, ExtraGroups, ExtraRoles, SSOOpts) ->
                 ["Extracted roles: " ++
                      misc:intersperse(ExtraRolesStr, ", ")]
         end,
-    misc:intersperse([MainError] ++ GroupsInfo ++ RolesInfo, ". ").
+    misc:intersperse([MainError, Hint] ++ FilterHint ++ GroupsInfo ++
+                         RolesInfo, ". ").

@@ -58,6 +58,11 @@
 
 handle_cluster_init(Req) ->
     menelaus_web_rbac:assert_no_users_upgrade(),
+    %% It would replace the admin credentials, which [admin, setup] alone
+    %% must not allow
+    ns_config_auth:is_system_provisioned() andalso
+        menelaus_util:global_error_exception(
+          400, <<"Cluster is already initialized">>),
     menelaus_util:survive_web_server_restart(
         fun () -> handle_cluster_init(Req, 10) end).
 

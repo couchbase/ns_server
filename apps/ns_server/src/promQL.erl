@@ -13,7 +13,8 @@
 -endif.
 
 -export([format_value/1, parse_value/1, format_promql/1,
-         parse_time_duration/1, is_aggregation_op/1]).
+         parse_time_duration/1, is_aggregation_op/1, is_valid_label_name/1,
+         is_valid_metric_name/1]).
 
 %% AST helpers
 -export([metric/1, rate/2, sum/1, sum_by/2, sum_without/2, bucket_metric/2,
@@ -170,26 +171,29 @@ format_promql_ast({range_vector, Expr, Duration}) when is_integer(Duration) ->
 format_promql_ast({range_vector, Expr, Duration}) ->
     [format_promql_ast(Expr), "[", Duration, "]"];
 format_promql_ast({Labels}) when is_list(Labels) ->
+    Matcher = fun (Name, Op, Value) ->
+                  [format_label_name(Name), Op, format_string(Value)]
+              end,
     LabelsIOLists =
       lists:map(
         fun ({re, Name, Value}) ->
-                [Name, "=~`", Value, "`"];
+                Matcher(Name, "=~", Value);
             ({not_re, Name, Value}) ->
-                [Name, "!~`", Value, "`"];
+                Matcher(Name, "!~", Value);
             ({eq_any, Name, [_|_] = Values}) ->
                 Escaped = [escape_re_chars(V) || V <- Values],
-                [Name, "=~`", lists:join("|", Escaped), "`"];
+                Matcher(Name, "=~", lists:join("|", Escaped));
             ({not_any, Name, [_|_] = Values}) ->
                 Escaped = [escape_re_chars(V) || V <- Values],
-                [Name, "!~`", lists:join("|", Escaped), "`"];
+                Matcher(Name, "!~", lists:join("|", Escaped));
             ({eq, Name, Value}) ->
-                [Name, "=`", Value, "`"];
+                Matcher(Name, "=", Value);
             ({not_eq, Name, Value}) ->
-                [Name, "!=`", Value, "`"]
+                Matcher(Name, "!=", Value)
         end, Labels),
     ["{" ++ lists:join(",", LabelsIOLists) ++ "}"];
 format_promql_ast(Bin) when is_binary(Bin) ->
-    <<"`", Bin/binary, "`">>;
+    format_string(Bin);
 format_promql_ast(N) when is_integer(N) ->
     erlang:integer_to_list(N);
 format_promql_ast(X) when is_float(X) ->
@@ -312,6 +316,54 @@ extract_merge_label(Props) ->
         _ -> not_found
     end.
 
+%% Label names are not quoted in PromQL, so anything other than a valid
+%% label name would change the structure of the query.
+is_valid_label_name(Name) ->
+    re:run(Name, "^[a-zA-Z_][a-zA-Z0-9_]*\\z", [{capture, none}]) =:= match.
+
+is_valid_metric_name(Name) ->
+    re:run(Name, "^[a-zA-Z_:][a-zA-Z0-9_:]*\\z", [{capture, none}]) =:= match.
+
+format_label_name(Name) ->
+    case is_valid_label_name(Name) of
+        true -> Name;
+        false -> erlang:error({invalid_label_name, Name})
+    end.
+
+%% Formats Str as a PromQL string literal that Prometheus unquotes back to
+%% exactly Str. This is only string-level quoting: when Str is a regex (e.g.
+%% produced by escape_re_chars), Prometheus first unquotes the literal and
+%% then compiles the result, so regex escaping is not affected by this.
+%%
+%% Raw strings (`...`) have no escape sequences and can contain anything but
+%% a backtick, so they are used when possible. A value with a backtick is
+%% formatted as a double-quoted string instead (Prometheus parses it as a Go
+%% string literal, see promql/parser/lex.go and util/strutil/quote.go):
+%%  - \ starts an escape sequence, so it must be escaped. Otherwise a value
+%%    ending with \ would escape the closing quote;
+%%  - " ends the string, so it must be escaped;
+%%  - a newline is not allowed in a double-quoted string, so it must be
+%%    escaped. Other control characters are allowed, but they are escaped
+%%    too, to keep the query readable in logs. \xNN is decoded to the byte
+%%    NN, so it is exact for any byte below 16#80;
+%%  - ` and ' must not be escaped: they have no special meaning in a
+%%    double-quoted string, and \` and \' are errors there;
+%%  - bytes >= 16#80 are passed as is: valid UTF-8 is kept as is, and
+%%    invalid UTF-8 makes Prometheus reject the query (same as with raw
+%%    strings).
+format_string(Str) ->
+    Bin = iolist_to_binary(Str),
+    case binary:match(Bin, <<"`">>) of
+        nomatch -> [$`, Bin, $`];
+        _ -> [$", << <<(escape_dq_char(C))/binary>> || <<C>> <= Bin >>, $"]
+    end.
+
+escape_dq_char($\\) -> <<"\\\\">>;
+escape_dq_char($") -> <<"\\\"">>;
+escape_dq_char(C) when C < 16#20; C =:= 16#7f ->
+    iolist_to_binary(io_lib:format("\\x~2.16.0b", [C]));
+escape_dq_char(C) -> <<C>>.
+
 escape_re_chars(Str) ->
     re:replace(Str, "[\\[\\].\\\\^$|()?*+{}]", "\\\\&",
                [{return,list}, global]).
@@ -409,6 +461,41 @@ format_promql_test() ->
     ?assertEqual(format_promql({[{not_any, <<"name">>,
                                   [<<"v1">>, <<"v2">>, <<"v3">>]}]}),
                  <<"{name!~`v1|v2|v3`}">>).
+
+format_promql_injection_test() ->
+    Injection = <<"`} or {bucket=~`.+`} #">>,
+    ?assertEqual(<<"{l1=\"`} or {bucket=~`.+`} #\",bucket=`b1`}">>,
+                 format_promql({[{eq, <<"l1">>, Injection},
+                                 {eq, <<"bucket">>, <<"b1">>}]})),
+    ?assertEqual(<<"{l1=~\"a`\\\\.\\\"\\x0a\"}">>,
+                 format_promql({[{re, <<"l1">>, <<"a`\\.\"\n">>}]})),
+    ?assertEqual(<<"{l1=~\"a`|b\\\\.c\"}">>,
+                 format_promql({[{eq_any, <<"l1">>, [<<"a`">>, <<"b.c">>]}]})),
+    ?assertEqual(<<"label_replace({},`l1`,\"`\",``,``)">>,
+                 format_promql({call, label_replace, none,
+                                [{[]}, <<"l1">>, <<"`">>, <<>>, <<>>]})),
+    ?assertEqual(<<"{l1=\"`\"}">>, format_promql({[{eq, "l1", "`"}]})),
+    ?assertError({invalid_label_name, _},
+                 format_promql({[{eq, <<"b=~\".+\"} or {x">>, <<"v">>}]})),
+    ?assertError({invalid_label_name, _},
+                 format_promql({[{eq, <<"l1\n">>, <<"v">>}]})),
+    ?assertError({invalid_label_name, _},
+                 format_promql({[{eq, <<"1l">>, <<"v">>}]})),
+    ?assertError({invalid_label_name, _},
+                 format_promql({[{eq, <<>>, <<"v">>}]})),
+    ?assert(is_valid_label_name(<<"__name__">>)),
+    ?assert(is_valid_label_name("le")).
+
+is_valid_metric_name_test() ->
+    ?assert(is_valid_metric_name(<<"kv_ops">>)),
+    ?assert(is_valid_metric_name("sys_cpu_host_seconds_total")),
+    ?assert(is_valid_metric_name(<<"ns:rule_name">>)),
+    ?assert(is_valid_metric_name("up")),
+    ?assertNot(is_valid_metric_name(<<"kv_ops`} or {name=`kv_ops">>)),
+    ?assertNot(is_valid_metric_name("kv_ops\n")),
+    ?assertNot(is_valid_metric_name("1kv")),
+    ?assertNot(is_valid_metric_name("kv-ops")),
+    ?assertNot(is_valid_metric_name("")).
 
 merge_test() ->
     ?assertEqual(format_promql({union, [{[{eq, <<"l1">>, <<"v1">>}]},
