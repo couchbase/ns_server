@@ -863,7 +863,8 @@ get_action(Req, {AppRoot, IsSSL, Plugins}, Path, PathTokens) ->
                      fun menelaus_web_sm:handle_post_settings/2,
                      [PathRest]};
                 ["settings", "web"] ->
-                    {{[admin, setup], write}, fun menelaus_web_settings:handle_settings_web_post/1};
+                    {{[admin, security, admin], write},
+                     fun menelaus_web_settings:handle_settings_web_post/1};
                 ["settings", "alerts"] ->
                     {{[settings], write}, fun menelaus_alert:handle_settings_alerts_post/1};
                 ["settings", "alerts", "testEmail"] ->

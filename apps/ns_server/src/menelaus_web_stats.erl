@@ -380,6 +380,8 @@ handle_range_get([MetricName | NotvalidatedFunctions], Req) ->
                     error:invalid_function ->
                         menelaus_util:web_exception(404, "not found")
                 end,
+    promQL:is_valid_metric_name(MetricName) orelse
+        menelaus_util:web_exception(400, "invalid metric name"),
     Now = os:system_time(millisecond),
     validator:handle(
       fun (Props) ->
@@ -390,6 +392,15 @@ handle_range_get([MetricName | NotvalidatedFunctions], Req) ->
                                                           timeout,
                                                           alignTimestamps])
                                 end, Props),
+          lists:foreach(
+            fun ({Name, Value}) ->
+                try
+                    validate_label_name(Name),
+                    validate_label_values(Name, [Value])
+                catch
+                    throw:Msg -> menelaus_util:web_exception(400, Msg)
+                end
+            end, Labels),
           AllLabels = [{<<"name">>, iolist_to_binary(MetricName)} | Labels],
           Metric = lists:map(
                      fun ({Name, Value}) ->
@@ -656,18 +667,40 @@ validate_label_props(LabelProps) ->
         true -> ok;
         false -> throw("Label name must be a string")
     end,
+    validate_label_name(Name),
     Val = proplists:get_value(<<"value">>, LabelProps),
-    case lists:member(Op, [<<"any">>, <<"not_any">>]) of
-        true ->
-            (is_list(Val) andalso lists:all(fun is_binary/1, Val)) orelse
-                throw(io_lib:format("label value for ~s must be a list of "
-                                    "strings when used with '~s' operation",
-                                    [Name, Op]));
-        false ->
-            is_binary(Val) orelse
-                throw(io_lib:format("label value for ~s must be a string",
-                                    [Name]))
-    end.
+    Values =
+        case lists:member(Op, [<<"any">>, <<"not_any">>]) of
+            true ->
+                (is_list(Val) andalso lists:all(fun is_binary/1, Val)) orelse
+                    throw(io_lib:format("label value for ~s must be a list of "
+                                        "strings when used with '~s' "
+                                        "operation", [Name, Op])),
+                Val;
+            false ->
+                is_binary(Val) orelse
+                    throw(io_lib:format("label value for ~s must be a string",
+                                        [Name])),
+                [Val]
+        end,
+    validate_label_values(Name, Values).
+
+%% Label names are not quoted in PromQL, so they must be validated.
+validate_label_name(Name) ->
+    promQL:is_valid_label_name(Name) orelse
+        throw(io_lib:format("invalid label name: ~s", [Name])).
+
+%% Label values are always quoted by promQL:format_promql, so this is
+%% not strictly needed. It is an extra layer of protection: no legitimate
+%% label value contains these characters.
+validate_label_values(Name, Values) ->
+    lists:foreach(
+      fun (Value) ->
+          re:run(Value, "[`\\x00-\\x1f\\x7f]", [{capture, none}]) =:= nomatch
+              orelse throw(io_lib:format("label value for ~s must not contain "
+                                         "backticks or control characters",
+                                         [Name]))
+      end, Values).
 
 validate_functions(Name, State) ->
     validator:validate(

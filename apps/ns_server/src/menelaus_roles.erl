@@ -2538,7 +2538,9 @@ catalog_access_matrix_test__() ->
 cluster_admin_test__() ->
     Roles = compile_roles([<<"cluster_admin">>], roles()),
     ?assertEqual(true, is_allowed({[settings, metrics], any}, Roles)),
-    ?assertEqual(false, is_allowed({[admin, settings, metrics], any}, Roles)).
+    ?assertEqual(false, is_allowed({[admin, settings, metrics], any}, Roles)),
+    ?assertEqual(true, is_allowed({[admin, setup], write}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, security, admin], write}, Roles)).
 
 eventing_admin_test__() ->
     Roles = compile_roles([<<"eventing_admin">>], roles()),
