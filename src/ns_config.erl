@@ -88,7 +88,7 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
 
--export([stop/0, resave/0, reannounce/0]).
+-export([stop/0, resave/0, resave/1, reannounce/0]).
 
 %% state sanitization
 -export([format_status/1]).
@@ -108,6 +108,7 @@ start_link(ConfigPath, PolicyMod) -> start_link([ConfigPath, PolicyMod]).
 
 stop()       -> gen_server:cast(?MODULE, stop).
 resave()     -> gen_server:call(?MODULE, resave).
+resave(Timeout) -> gen_server:call(?MODULE, resave, Timeout).
 reannounce() -> gen_server:call(?MODULE, reannounce).
 
 sync() ->
