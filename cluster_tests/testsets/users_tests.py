@@ -1655,3 +1655,386 @@ class RbacCommunityTests(testlib.BaseTestSet):
             testlib.put_fail(self.cluster,
                              f'/settings/rbac/users/local/testuser',
                              400, data=data)
+
+
+# Permissions menelaus_web_rbac checks on top of the one the route requires
+SECURITY_READ = 'cluster.admin.security.admin!read'
+SECURITY_WRITE = 'cluster.admin.security.admin!write'
+LOCAL_READ = 'cluster.admin.users.local!read'
+LOCAL_WRITE = 'cluster.admin.users.local!write'
+EXTERNAL_READ = 'cluster.admin.users.external!read'
+EXTERNAL_WRITE = 'cluster.admin.users.external!write'
+USER_ADMIN_READ = 'cluster.admin.users.admin!read'
+USER_ADMIN_WRITE = 'cluster.admin.users.admin!write'
+
+# Every built-in security role is also a user admin role, and only admin has
+# SECURITY_WRITE or USER_ADMIN_WRITE, so without these custom roles no
+# request could fail only one of the checks for them
+SECURITY_ROLE = 'rbac_checks_security'
+SECURITY_WRITER = 'rbac_checks_security_writer'
+LOCAL_SECURITY_WRITER = 'rbac_checks_local_security_writer'
+CUSTOM_ROLES = {
+    # A security role that is not a user admin role
+    SECURITY_ROLE: {'cluster.admin.security': ['read']},
+    # All the permissions above but USER_ADMIN_WRITE
+    SECURITY_WRITER: {'cluster.admin.users': 'all',
+                      'cluster.admin.users.admin': 'none',
+                      'cluster.admin.security.admin': 'all'},
+    # All the permissions above but EXTERNAL_*
+    LOCAL_SECURITY_WRITER: {'cluster.admin.users': 'all',
+                            'cluster.admin.users.external': 'none',
+                            'cluster.admin.security.admin': 'all'}}
+
+# Built-in requesters. Of the permissions above, user_admin_local has
+# LOCAL_*, user_admin_external has EXTERNAL_*, security_admin has LOCAL_READ,
+# EXTERNAL_READ and USER_ADMIN_READ.
+LOCAL_USER_ADMIN = 'user_admin_local'
+EXTERNAL_USER_ADMIN = 'user_admin_external'
+SECURITY_ADMIN = 'security_admin'
+
+# Built-in target roles: neither security nor user admin, user admin only,
+# both
+PLAIN_ROLE = 'ro_admin'
+USER_ADMIN_ROLE = 'user_admin_external'
+SECURITY_USER_ADMIN_ROLE = 'security_admin'
+
+LDAP_GROUP_REF = 'cn=rbac_check,dc=example,dc=com'
+
+
+# Verifies that each check menelaus_web_rbac does after the route's own
+# permission check forbids access when it should. See assert_forbidden for
+# how the tests pin the check that fired.
+class RbacSecurityChecksTestSet(testlib.BaseTestSet):
+
+    @staticmethod
+    def requirements():
+        # Custom roles need the provisioned profile
+        return testlib.ClusterRequirements(edition="Provisioned")
+
+    def setup(self):
+        self.cleanup = []
+        self.requesters = {}
+        for role, permissions in CUSTOM_ROLES.items():
+            testlib.put_succ(self.cluster, custom_role_path(role),
+                             json={'name': role, 'permissions': permissions})
+
+    def teardown(self):
+        for role in CUSTOM_ROLES:
+            testlib.ensure_deleted(self.cluster, custom_role_path(role))
+
+    def test_teardown(self):
+        # Reverse order, so users go before the groups they are in
+        while self.cleanup:
+            testlib.ensure_deleted(self.cluster, self.cleanup.pop())
+        self.requesters = {}
+
+    def get_user_checks_test(self):
+        # Domain of the user
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_READ, 'GET',
+                              self.create_user('local', PLAIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_READ, 'GET',
+                              self.create_user('external', PLAIN_ROLE))
+
+        # Security roles of the user, given directly or via a group
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET',
+                              self.create_user('local', SECURITY_ROLE))
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET',
+                              self.create_user('local', SECURITY_ROLE,
+                                               via_group=True))
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET',
+                              self.create_user('external', SECURITY_ROLE))
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET',
+                              self.create_user('external', SECURITY_ROLE,
+                                               via_group=True))
+
+        # User admin roles of the user, given directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_READ, 'GET',
+                              self.create_user('local', USER_ADMIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_READ, 'GET',
+                              self.create_user('local', USER_ADMIN_ROLE,
+                                               via_group=True))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_READ, 'GET',
+                              self.create_user('external', USER_ADMIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_READ, 'GET',
+                              self.create_user('external', USER_ADMIN_ROLE,
+                                               via_group=True))
+
+    def patch_user_checks_test(self):
+        data = {'password': testlib.random_str(10)}
+
+        # Domain of the user
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_WRITE, 'PATCH',
+                              self.create_user('local', PLAIN_ROLE),
+                              data=data)
+
+        # User admin roles of the user, given directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PATCH',
+                              self.create_user('local', USER_ADMIN_ROLE),
+                              data=data)
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PATCH',
+                              self.create_user('local', USER_ADMIN_ROLE,
+                                               via_group=True),
+                              data=data)
+
+    def put_user_checks_test(self):
+        def new_user(domain):
+            path = f'/settings/rbac/users/{domain}/{testlib.random_str(10)}'
+            self.cleanup.append(path)
+            return path
+
+        def user_data(domain, **data):
+            if domain == 'local':
+                data['password'] = testlib.random_str(10)
+            return data
+
+        security_group = self.create_group(SECURITY_ROLE)
+        user_admin_group = self.create_group(USER_ADMIN_ROLE)
+        ldap_group = self.create_group(PLAIN_ROLE,
+                                       ldap_group_ref=LDAP_GROUP_REF)
+
+        # Domain of the user
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=PLAIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              new_user('external'),
+                              data=user_data('external', roles=PLAIN_ROLE))
+
+        # Security roles being assigned, directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=SECURITY_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=PLAIN_ROLE,
+                                             groups=security_group))
+
+        # Security roles the user already has, directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              self.create_user('local', SECURITY_ROLE),
+                              data=user_data('local', roles=PLAIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              self.create_user('local', SECURITY_ROLE,
+                                               via_group=True),
+                              data=user_data('local', roles=PLAIN_ROLE))
+
+        # User admin roles being assigned, directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=USER_ADMIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=PLAIN_ROLE,
+                                             groups=user_admin_group))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              new_user('external'),
+                              data=user_data('external',
+                                             roles=USER_ADMIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              new_user('external'),
+                              data=user_data('external', roles=PLAIN_ROLE,
+                                             groups=user_admin_group))
+
+        # User admin roles the user already has, directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              self.create_user('local', USER_ADMIN_ROLE),
+                              data=user_data('local', roles=PLAIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              self.create_user('local', USER_ADMIN_ROLE,
+                                               via_group=True),
+                              data=user_data('local', roles=PLAIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              self.create_user('external', USER_ADMIN_ROLE),
+                              data=user_data('external', roles=PLAIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              self.create_user('external', USER_ADMIN_ROLE,
+                                               via_group=True),
+                              data=user_data('external', roles=PLAIN_ROLE))
+
+        # SECURITY_USER_ADMIN_ROLE counts as a user admin role, so it
+        # requires USER_ADMIN_WRITE
+        self.assert_forbidden(SECURITY_WRITER, USER_ADMIN_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local',
+                                             roles=SECURITY_USER_ADMIN_ROLE))
+
+        # Groups mapped to LDAP groups, being joined (MB-44169)
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              new_user('local'),
+                              data=user_data('local', roles=PLAIN_ROLE,
+                                             groups=ldap_group))
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              self.create_user('local', PLAIN_ROLE),
+                              data=user_data('local', roles=PLAIN_ROLE,
+                                             groups=ldap_group))
+
+    def delete_user_checks_test(self):
+        # Domain of the user
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_WRITE, 'DELETE',
+                              self.create_user('local', PLAIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'DELETE',
+                              self.create_user('external', PLAIN_ROLE))
+
+        # Security roles of the user, given directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              self.create_user('local', SECURITY_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              self.create_user('local', SECURITY_ROLE,
+                                               via_group=True))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              self.create_user('external', SECURITY_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              self.create_user('external', SECURITY_ROLE,
+                                               via_group=True))
+
+        # User admin roles of the user, given directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'DELETE',
+                              self.create_user('local', USER_ADMIN_ROLE))
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'DELETE',
+                              self.create_user('local', USER_ADMIN_ROLE,
+                                               via_group=True))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'DELETE',
+                              self.create_user('external', USER_ADMIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, USER_ADMIN_WRITE, 'DELETE',
+                              self.create_user('external', USER_ADMIN_ROLE,
+                                               via_group=True))
+
+        # SECURITY_USER_ADMIN_ROLE counts as a user admin role, so it
+        # requires USER_ADMIN_WRITE
+        self.assert_forbidden(SECURITY_WRITER, USER_ADMIN_WRITE, 'DELETE',
+                              self.create_user('local',
+                                               SECURITY_USER_ADMIN_ROLE))
+
+    def get_group_checks_test(self):
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET',
+                              group_path(self.create_group(SECURITY_ROLE)))
+
+    def put_group_checks_test(self):
+        def new_group():
+            path = group_path(testlib.random_str(10))
+            self.cleanup.append(path)
+            return path
+
+        # Roles being assigned
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              new_group(), data={'roles': SECURITY_ROLE})
+        # SECURITY_USER_ADMIN_ROLE counts as a user admin role, so it
+        # requires USER_ADMIN_WRITE
+        self.assert_forbidden(SECURITY_WRITER, USER_ADMIN_WRITE, 'PUT',
+                              new_group(),
+                              data={'roles': SECURITY_USER_ADMIN_ROLE})
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              new_group(), data={'roles': USER_ADMIN_ROLE})
+
+        # Roles the group already has
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              group_path(self.create_group(SECURITY_ROLE)),
+                              data={'roles': PLAIN_ROLE})
+        self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
+                              group_path(self.create_group(USER_ADMIN_ROLE)),
+                              data={'roles': PLAIN_ROLE})
+
+        # LDAP group reference being set or removed, as a PUT without one
+        # removes it (MB-44169)
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              new_group(),
+                              data={'roles': PLAIN_ROLE,
+                                    'ldap_group_ref': LDAP_GROUP_REF})
+        group = self.create_group(PLAIN_ROLE, ldap_group_ref=LDAP_GROUP_REF)
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              group_path(group), data={'roles': PLAIN_ROLE})
+
+        # Security roles in a group mapped to an LDAP group need
+        # EXTERNAL_WRITE too
+        self.assert_forbidden(LOCAL_SECURITY_WRITER, EXTERNAL_WRITE, 'PUT',
+                              new_group(),
+                              data={'roles': SECURITY_ROLE,
+                                    'ldap_group_ref': LDAP_GROUP_REF})
+
+    def delete_group_checks_test(self):
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              group_path(self.create_group(SECURITY_ROLE)))
+        group = self.create_group(PLAIN_ROLE, ldap_group_ref=LDAP_GROUP_REF)
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'DELETE',
+                              group_path(group))
+
+    def profile_checks_test(self):
+        local_user = self.create_user('local', PLAIN_ROLE).split('/')[-1]
+        local = f'/settings/rbac/profiles/local/{local_user}'
+        external = f'/settings/rbac/profiles/external/{testlib.random_str(10)}'
+        admin = f'/settings/rbac/profiles/admin/{self.cluster.auth[0]}'
+        self.cleanup += [local, external]
+
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_READ, 'GET', local)
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_WRITE, 'PUT', local,
+                              json={})
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, LOCAL_WRITE, 'DELETE',
+                              local)
+
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_READ, 'GET',
+                              external)
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'PUT',
+                              external, json={})
+        self.assert_forbidden(LOCAL_USER_ADMIN, EXTERNAL_WRITE, 'DELETE',
+                              external)
+
+        self.assert_forbidden(SECURITY_ADMIN, SECURITY_READ, 'GET', admin)
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT', admin,
+                              json={})
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'DELETE',
+                              admin)
+
+    def create(self, path, **kwargs):
+        testlib.put_succ(self.cluster, path, **kwargs)
+        self.cleanup.append(path)
+
+    # Creates a user with the role, given directly or via a new group
+    def create_user(self, domain, role, via_group=False, ldap_group_ref=None):
+        path = f'/settings/rbac/users/{domain}/{testlib.random_str(10)}'
+        if via_group:
+            data = {'groups': self.create_group(role, ldap_group_ref)}
+        else:
+            data = {'roles': role}
+        if domain == 'local':
+            data['password'] = testlib.random_str(10)
+        self.create(path, data=data)
+        return path
+
+    def create_group(self, roles, ldap_group_ref=None):
+        group = testlib.random_str(10)
+        data = {'roles': roles}
+        if ldap_group_ref is not None:
+            data['ldap_group_ref'] = ldap_group_ref
+        self.create(group_path(group), data=data)
+        return group
+
+    # Each case makes only one check fail: the requester has the permissions
+    # of the other checks, or the target has no roles of their type. So the
+    # 403 names the permission of that check, whatever order the checks run
+    # in, and the route's own check would name another one.
+    def assert_forbidden(self, requester_role, permission, method, path,
+                         **kwargs):
+        if requester_role not in self.requesters:
+            user = testlib.random_str(10)
+            password = testlib.random_str(10)
+            self.create(f'/settings/rbac/users/local/{user}',
+                        data={'roles': requester_role, 'password': password})
+            self.requesters[requester_role] = (user, password)
+        r = testlib.request(method, self.cluster, path,
+                            auth=self.requesters[requester_role], **kwargs)
+        try:
+            permissions = r.json().get('permissions')
+        except (ValueError, AttributeError):
+            permissions = None
+        testlib.assert_eq((r.status_code, permissions), (403, [permission]),
+                          name=f'result of {method} {path} {kwargs} by '
+                               f'{requester_role}',
+                          resp=r)
+
+
+def group_path(group):
+    return f'/settings/rbac/groups/{group}'
+
+
+def custom_role_path(role):
+    return f'/settings/rbac/customRoles/{role}'
