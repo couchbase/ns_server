@@ -22,6 +22,10 @@
 -include("ns_common.hrl").
 -include("ns_log.hrl").
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 -record(state, {}).
 
 start_link(Name) ->
@@ -64,7 +68,13 @@ pre_format_msg(Msg) ->
     %% our code demands msg to be a list, but it's more efficient to
     %% store and pass around binaries rather than mostly strings (but
     %% in fact iolists)
-    [iolist_to_binary(Msg)].
+    try iolist_to_binary(Msg) of
+        Bin ->
+            [Bin]
+    catch error:badarg ->
+            %% Characters beyond latin1, so it isn't a list of bytes
+            [unicode:characters_to_binary(Msg)]
+    end.
 
 do_log(#log_info{loglevel=LogLevel, time=Time, module=Module,
                  node=Node, user_data=undefined} = _Info, Msg) ->
@@ -95,3 +105,11 @@ get_loglevel(Module, Code) ->
         crit -> critical;
         _ -> info % Anything unknown is info (this includes {'EXIT', Reason})
     end.
+
+-ifdef(TEST).
+pre_format_msg_test() ->
+    Utf8 = <<"/d", 1092/utf8>>,
+    ?assertEqual([Utf8], pre_format_msg(binary_to_list(Utf8))),
+    ?assertEqual([Utf8], pre_format_msg("/d\x{444}")),
+    ?assertEqual([<<"ab">>], pre_format_msg(["a", <<"b">>])).
+-endif.
