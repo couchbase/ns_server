@@ -57,6 +57,10 @@
 -define(VM_SUFFIXES, ["babysitter", "ns_server", "ns_couchdb"]).
 %% Must match CRASH_DUMP_SLOTS in couchbase-server.sh
 -define(DUMP_SLOTS, 10).
+%% Without a limit, a VM that crashes while the directory is on a hung mount
+%% never exits, so it isn't restarted. Generous, so that large dumps are still
+%% written completely. Must match ERL_CRASH_DUMP_SECONDS in couchbase-server.sh
+-define(DUMP_SECONDS, "600").
 %% At least this many random hex characters in the probe name, so that others
 %% who can write to the directory can't guess it
 -define(PROBE_MIN_RANDOM_CHARS, 16).
@@ -562,6 +566,9 @@ from_native_name(Name, latin1) ->
 %% called before logging is up.
 -spec setup_babysitter_env() -> [{string(), list()}].
 setup_babysitter_env() ->
+    %% Read when the dump is written, and inherited by the other VMs
+    os:getenv("ERL_CRASH_DUMP_SECONDS") =:= false andalso
+        os:putenv("ERL_CRASH_DUMP_SECONDS", ?DUMP_SECONDS),
     case {os:getenv("ERLSRV_SERVICE_NAME"), os:getenv("ERL_CRASH_DUMP_BASE")} of
         {false, Base} when Base =/= false ->
             %% Started by couchbase-server.sh or cluster_run
@@ -674,7 +681,10 @@ service_env_args(Service, Location, Slot) ->
     Next = next_slot(parse_slot(Slot)),
     Env = [{"ERL_CRASH_DUMP_BASE", ?SERVICE_BASE},
            {"ERL_CRASH_DUMP_SLOT", Next},
-           {"ERL_CRASH_DUMP", babysitter_dump_path(Location, Next)}],
+           {"ERL_CRASH_DUMP", babysitter_dump_path(Location, Next)},
+           %% So that the limit applies before setup_babysitter_env/0 too
+           {"ERL_CRASH_DUMP_SECONDS",
+            os:getenv("ERL_CRASH_DUMP_SECONDS", ?DUMP_SECONDS)}],
     ["set", Service | lists:append([["-env", Name ++ "=" ++ Value] ||
                                        {Name, Value} <- Env])].
 
@@ -806,17 +816,21 @@ choose_slot_test() ->
 
 service_env_args_test() ->
     Location = location("C:\\dumps", 'ns_1@h', "u"),
+    Seconds = "ERL_CRASH_DUMP_SECONDS=" ++
+        os:getenv("ERL_CRASH_DUMP_SECONDS", ?DUMP_SECONDS),
     ?assertEqual(["set", "CouchbaseServer",
                   "-env", "ERL_CRASH_DUMP_BASE=erl_crash.dump",
                   "-env", "ERL_CRASH_DUMP_SLOT=1",
                   "-env", "ERL_CRASH_DUMP=" ++
                       filename:join("C:\\dumps", "erl_crash.dump") ++
-                      ".1.ns_1@h.u.babysitter"],
+                      ".1.ns_1@h.u.babysitter",
+                  "-env", Seconds],
                  service_env_args("CouchbaseServer", Location, "10")),
     ?assertEqual(["set", "CouchbaseServer",
                   "-env", "ERL_CRASH_DUMP_BASE=erl_crash.dump",
                   "-env", "ERL_CRASH_DUMP_SLOT=4",
-                  "-env", "ERL_CRASH_DUMP=erl_crash.dump.babysitter"],
+                  "-env", "ERL_CRASH_DUMP=erl_crash.dump.babysitter",
+                  "-env", Seconds],
                  service_env_args("CouchbaseServer", undefined, "3")),
     ?assertEqual("erl_crash.dump.babysitter",
                  babysitter_dump_path(<<"bad">>, "3")).

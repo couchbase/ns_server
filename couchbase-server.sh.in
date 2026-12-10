@@ -71,6 +71,10 @@ ERL_CRASH_DUMP_BASE=erl_crash.dump.$(date +%s).$$
 ERL_CRASH_DUMP=$ERL_CRASH_DUMP_BASE.babysitter
 export ERL_CRASH_DUMP_BASE
 export ERL_CRASH_DUMP
+# Otherwise a VM that crashes while the crash dump directory is on a hung mount
+# never exits. Must match DUMP_SECONDS in crash_dump_mgr.erl
+: "${ERL_CRASH_DUMP_SECONDS:=600}"
+export ERL_CRASH_DUMP_SECONDS
 
 ERL_FULLSWEEP_AFTER=512
 export ERL_FULLSWEEP_AFTER
