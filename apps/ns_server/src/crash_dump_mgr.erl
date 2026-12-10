@@ -368,13 +368,24 @@ set_dump_path(Node, Path) ->
 
 %% Called via rpc on babysitter, ns_server and ns_couchdb nodes
 set_local_dump_path(Path) ->
+    NativePath = native_name(Path),
     case os:getenv("ERL_CRASH_DUMP") of
-        Path ->
+        NativePath ->
             unchanged;
         Old ->
-            true = os:putenv("ERL_CRASH_DUMP", Path),
+            true = os:putenv("ERL_CRASH_DUMP", NativePath),
             {changed, Old}
     end.
+
+%% In latin1 filename mode (non UTF-8 locale) the VM passes the characters of
+%% file names and env variables as bytes, so they must be UTF-8 encoded first.
+native_name(Name) ->
+    native_name(Name, file:native_name_encoding()).
+
+native_name(Name, utf8) ->
+    Name;
+native_name(Name, latin1) ->
+    binary_to_list(unicode:characters_to_binary(Name)).
 
 %% A restarted VM gets its path only once this process is up, so until then
 %% it uses the path derived from its parent's one, which is kept up to date.
@@ -425,6 +436,11 @@ dump_path_test() ->
                      lists:duplicate(59, $h) ++ ".u.ns_server",
                  dump_path("/dumps", "/data/erl_crash.dump.1.2", "3", LongNode,
                            "u", "ns_server")).
+
+native_name_test() ->
+    ?assertEqual("/dumps/\x{444}", native_name("/dumps/\x{444}", utf8)),
+    ?assertEqual("/dumps/\xd1\x84", native_name("/dumps/\x{444}", latin1)),
+    ?assertEqual("/dumps", native_name("/dumps", latin1)).
 
 child_dump_path_test() ->
     ?assertEqual("/dumps/erl_crash.dump.1.2.ns_1@h.ns_server",
