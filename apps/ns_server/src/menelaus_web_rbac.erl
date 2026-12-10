@@ -236,6 +236,7 @@ handle_get(Req) ->
 
     RV = [{ldapEnabled, LdapEnabled},
           {samlEnabled, menelaus_web_saml:is_enabled()},
+          {jwtEnabled, menelaus_web_jwt:is_enabled()},
           {saslauthdAuthEnabled, SaslauthdAuthEnabled}],
 
     menelaus_util:reply_json(Req, {RV}).
