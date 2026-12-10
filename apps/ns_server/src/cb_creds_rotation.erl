@@ -361,4 +361,8 @@ update_admin_pass(Node, NewPasswords) ->
               false -> List;
               NewList when is_list(NewList) -> NewList
           end
-      end).
+      end),
+    %% Persist each phase, as restarting more than one phase behind memcached
+    %% leaves ns_server unable to authenticate if we've not yet persisted our
+    %% side of the change.
+    ok = ns_config:resave(infinity).
