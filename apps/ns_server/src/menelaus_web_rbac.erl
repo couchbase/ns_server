@@ -1110,8 +1110,12 @@ handle_patch_user(UserId, Req) ->
                     reply_unknown_user_error(Req);
                 true ->
                     verify_domain_access(Req, Identity, write),
-                    verify_user_admin_roles_access(
-                      Req, write, ?cut(menelaus_users:get_roles(Identity))),
+                    %% Prevents taking over a user with roles the requester
+                    %% can't assign, e.g. by resetting their password
+                    verify_roles_access(
+                      Req, [{?SECURITY_WRITE, security} |
+                            user_admin_roles_checks(write)],
+                      ?cut(menelaus_users:get_roles(Identity))),
                     handle_patch_user_with_identity(Req, Identity,
                                                     patch_user_validators())
             end;
@@ -1177,8 +1181,11 @@ put_user_validators(Req, GetUserIdFun, GroupCheckFun, ValidatePassword,
         %% If there's a security role and a restore isn't being done then
         %% adequate permission is required. If a restore is being done then
         %% any security role will be skipped.
+        %% This prevents granting security roles without SECURITY_WRITE.
+        %% LOCAL_WRITE isn't checked here: the domain check requires it for
+        %% local users, and external users don't need it.
         [validator_verify_security_roles_access(
-           roles, Req, [?LOCAL_WRITE, ?SECURITY_WRITE], ExtraRolesFun, _)
+           roles, Req, [?SECURITY_WRITE], ExtraRolesFun, _)
          || not DoingRestore] ++
         [validate_locked(GetUserIdFun, _) || Is79] ++
         [validate_password(_) || ValidatePassword] ++
@@ -1376,11 +1383,6 @@ validator_verify_security_roles_access(RolesName, Req, Permissions,
 %% specified permission.
 verify_security_roles_access(Req, Permission, RolesFun) ->
     verify_roles_access(Req, [{Permission, security}], RolesFun).
-
-%% If any of the roles are "user admin roles" ensure the request has the
-%% user admin permission for the specified access.
-verify_user_admin_roles_access(Req, Access, RolesFun) ->
-    verify_roles_access(Req, user_admin_roles_checks(Access), RolesFun).
 
 user_admin_roles_checks(Access) ->
     case cluster_compat_mode:is_cluster_80() of

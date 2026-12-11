@@ -1767,6 +1767,15 @@ class RbacSecurityChecksTestSet(testlib.BaseTestSet):
                               self.create_user('local', PLAIN_ROLE),
                               data=data)
 
+        # Security roles of the user, given directly or via a group
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PATCH',
+                              self.create_user('local', SECURITY_ROLE),
+                              data=data)
+        self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PATCH',
+                              self.create_user('local', SECURITY_ROLE,
+                                               via_group=True),
+                              data=data)
+
         # User admin roles of the user, given directly or via a group
         self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PATCH',
                               self.create_user('local', USER_ADMIN_ROLE),
@@ -1808,6 +1817,14 @@ class RbacSecurityChecksTestSet(testlib.BaseTestSet):
                               new_user('local'),
                               data=user_data('local', roles=PLAIN_ROLE,
                                              groups=security_group))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              new_user('external'),
+                              data=user_data('external',
+                                             roles=SECURITY_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              new_user('external'),
+                              data=user_data('external', roles=PLAIN_ROLE,
+                                             groups=security_group))
 
         # Security roles the user already has, directly or via a group
         self.assert_forbidden(LOCAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
@@ -1817,6 +1834,13 @@ class RbacSecurityChecksTestSet(testlib.BaseTestSet):
                               self.create_user('local', SECURITY_ROLE,
                                                via_group=True),
                               data=user_data('local', roles=PLAIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              self.create_user('external', SECURITY_ROLE),
+                              data=user_data('external', roles=PLAIN_ROLE))
+        self.assert_forbidden(EXTERNAL_USER_ADMIN, SECURITY_WRITE, 'PUT',
+                              self.create_user('external', SECURITY_ROLE,
+                                               via_group=True),
+                              data=user_data('external', roles=PLAIN_ROLE))
 
         # User admin roles being assigned, directly or via a group
         self.assert_forbidden(LOCAL_USER_ADMIN, USER_ADMIN_WRITE, 'PUT',
