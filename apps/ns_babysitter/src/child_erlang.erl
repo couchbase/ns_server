@@ -111,7 +111,8 @@ child_start(Arg) ->
         maybe_enable_code_coverage(),
         do_child_start(Arg)
     catch T:E:S ->
-        io:format("Can't start process with arg ~p ~p:~p~n~p~n", [Arg, T, E, S]),
+        (catch io:format("Can't start process with arg ~p ~p:~p~n~p~n",
+                         [Arg, T, E, S])),
         (catch ?log_debug("Can't start process: with arg ~p ~p:~p~n~p~n", [Arg, T, E, S])),
         timer:sleep(1000),
         misc:halt(3)
@@ -145,7 +146,9 @@ do_child_start([ModuleToBootAsString]) ->
     child_loop(Port, BootModule).
 
 child_loop_quick_exit(BootModule) ->
-    io:format("EOF. Exiting\n"),
+    %% The parent may be gone, and on windows writing to the closed pipe
+    %% raises
+    (catch io:format("EOF. Exiting\n")),
     try BootModule:get_quick_stop() of
         Fn ->
             Fn()
