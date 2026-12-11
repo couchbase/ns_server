@@ -153,6 +153,8 @@ class JWTTests(testlib.BaseTestSet):
         # Not configured by default - returns 200 with empty issuers list
         r = testlib.get_succ(self.cluster, self.endpoint)
         assert r.json() == {"enabled": False, "issuers": []}
+        r = testlib.get_succ(self.cluster, "/settings/rbac")
+        assert r.json()["jwtEnabled"] is False
 
     def teardown(self):
         testlib.delete_succ(self.cluster, self.endpoint)
@@ -338,6 +340,8 @@ class JWTTests(testlib.BaseTestSet):
         assert len(r.json()["issuers"]) == 1
         assert r.json()["issuers"][0]["name"] == "iss1"
         assert r.json()["issuers"][0]["jwks"] == jwks
+        r = testlib.get_succ(self.cluster, "/settings/rbac")
+        assert r.json()["jwtEnabled"] is True
 
         # Test adding second issuer
         payload["issuers"].append(
