@@ -11,10 +11,12 @@
 // crash_dump_mgr in a separate OS process, since file calls on a hung
 // filesystem may never return.
 //
-// Usage: crash_dump_dir_check <dir> <probe file name>
+// Usage: crash_dump_dir_check <absolute dir> <probe file name>
 //
-// Prints ok, does_not_exist, not_a_directory, path_too_long, not_writable or,
-// if the directory can't be examined, the errno name (e.g. eacces).
+// Prints ok, does_not_exist, not_a_directory, unsafe_parent,
+// not_owned_by_service_user, writable_by_others, accessible_by_group,
+// path_too_long, not_writable or, if the directory can't be examined, the
+// errno name (e.g. eacces).
 package main
 
 import (
@@ -47,6 +49,9 @@ func check(dir, probe string) error {
 	case !info.IsDir():
 		return errNotADirectory
 	}
+	if err := checkPermissions(dir); err != nil {
+		return err
+	}
 
 	// The access bits don't reflect ACLs, so the only reliable check is to
 	// create a file. It is created exclusively, so that a symlink planted by
@@ -75,9 +80,11 @@ func resultName(err error) string {
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr,
-			"usage: crash_dump_dir_check <dir> <probe file name>")
+	// The VMs would resolve a relative dir against their own working
+	// directory, not ours
+	if len(os.Args) != 3 || !filepath.IsAbs(os.Args[1]) {
+		fmt.Fprintln(os.Stderr, "usage: crash_dump_dir_check "+
+			"<absolute dir> <probe file name>")
 		os.Exit(2)
 	}
 

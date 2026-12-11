@@ -82,7 +82,8 @@ class CrashDumpTests(testlib.BaseTestSet):
 
     def missing_dir_alert_test(self):
         removed = os.path.join(self.dir, 'removed')
-        os.mkdir(removed)
+        # The umask may let the group write to it, which is rejected
+        os.mkdir(removed, 0o700)
         set_dir(self.cluster, removed)
         # Applying writes a probe file there, so wait for it to finish
         self.wait_for_dumps_in_dir(True)

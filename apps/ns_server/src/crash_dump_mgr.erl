@@ -945,7 +945,7 @@ check_dir_path_too_long_test() ->
                                            list_to_binary(
                                              lists:duplicate(32, $u))),
             try
-                ok = file:make_dir(Root),
+                ok = make_private_dir(Root),
                 Dir = make_dir_of_length(Root, PathMax - 100),
                 ?assertEqual({error, path_too_long}, check_dir(Dir)),
                 ?assertEqual({ok, []}, file:list_dir(Dir))
@@ -960,7 +960,7 @@ make_dir_of_length(Dir, Len) when length(Dir) >= Len ->
 make_dir_of_length(Dir, Len) ->
     N = max(1, min(200, Len - length(Dir) - 1)),
     Sub = filename:join(Dir, lists:duplicate(N, $d)),
-    ok = file:make_dir(Sub),
+    ok = make_private_dir(Sub),
     make_dir_of_length(Sub, Len).
 
 check_dir_test() ->
@@ -969,7 +969,7 @@ check_dir_test() ->
     fake_ns_config:setup(),
     fake_ns_config:update_snapshot({node, node(), uuid}, <<"u">>),
     try
-        ok = file:make_dir(Dir),
+        ok = make_private_dir(Dir),
         ok = file:write_file(File, <<>>),
         ?assertEqual(ok, check_dir(Dir)),
         ?assertEqual({ok, ["file"]}, file:list_dir(Dir)),
@@ -988,6 +988,46 @@ check_dir_test() ->
     after
         file:change_mode(Dir, 8#700),
         file:del_dir_r(Dir),
+        fake_ns_config:teardown()
+    end.
+
+%% Windows isn't checked
+check_dir_permissions_test() ->
+    case misc:is_windows() of
+        true -> ok;
+        false -> check_dir_permissions()
+    end.
+
+check_dir_permissions() ->
+    Root = test_dir(),
+    Shared = filename:join(Root, "shared"),
+    Dir = filename:join(Root, "dir"),
+    fake_ns_config:setup(),
+    fake_ns_config:update_snapshot({node, node(), uuid}, <<"u">>),
+    try
+        ok = make_private_dir(Root),
+        ok = file:make_dir(Shared),
+        ok = file:make_dir(Dir),
+        ok = file:make_dir(filename:join(Shared, "dir")),
+        ok = file:make_symlink(Dir, filename:join(Shared, "link")),
+        ok = file:change_mode(Dir, 8#700),
+        ok = file:change_mode(Shared, 8#777),
+        ?assertEqual(ok, check_dir(Dir)),
+        %% Others could replace the directory or the symlink
+        ?assertEqual({error, unsafe_parent},
+                     check_dir(filename:join(Shared, "dir"))),
+        ?assertEqual({error, unsafe_parent},
+                     check_dir(filename:join(Shared, "link"))),
+        ?assertEqual({error, unsafe_parent},
+                     check_dir(filename:join([Root, "dir", "..", "shared",
+                                              "dir"]))),
+        %% file:change_mode/2 drops the sticky bit
+        "" = os:cmd("chmod 1777 '" ++ Shared ++ "'"),
+        ?assertEqual(ok, check_dir(filename:join(Shared, "link"))),
+        ok = file:change_mode(Dir, 8#770),
+        ?assertEqual({error, writable_by_others}, check_dir(Dir))
+    after
+        file:del_dir_r(Root),
         fake_ns_config:teardown()
     end.
 
@@ -1035,4 +1075,10 @@ dir_check_exit_test() ->
 test_dir() ->
     {ok, Cwd} = file:get_cwd(),
     filename:join(Cwd, "crash_dump_mgr_test." ++ os:getpid()).
+
+%% Not left to the umask, since the check rejects a directory or a parent that
+%% the group can write to
+make_private_dir(Dir) ->
+    ok = file:make_dir(Dir),
+    file:change_mode(Dir, 8#700).
 -endif.
