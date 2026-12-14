@@ -364,14 +364,8 @@ fetch_jwks_from_oidc_discovery(DiscoveryURL, IssuerProps) ->
                                 "GET", [], <<>>, DiscoveryTimeout,
                                 [{connect_options, DiscoveryOpts}]) of
             {ok, {{200, _}, _RespHeaders, Body}} ->
-                case jose:decode(Body) of
-                    Map when is_map(Map) ->
-                        JwksUriBin = maps:get(<<"jwks_uri">>, Map),
-                        JwksURL = binary_to_list(JwksUriBin),
-                        fetch_jwks_from_url(JwksURL, IssuerProps);
-                    _ ->
-                        throw(invalid_discovery)
-                end;
+                JwksURL = parse_discovery_jwks_uri(Body),
+                fetch_jwks_from_url(JwksURL, IssuerProps);
             {ok, {{Status, _Reason}, _RespHeaders, _RespBody}} ->
                 throw({rest_failed, DiscoveryURL, {status, Status}});
             {error, Reason} ->
@@ -382,6 +376,18 @@ fetch_jwks_from_oidc_discovery(DiscoveryURL, IssuerProps) ->
             ?log_error("Failed to get OIDC discovery from ~p.~nReason: ~p",
                        [DiscoveryURL, Error]),
             {error, Error}
+    end.
+
+-spec parse_discovery_jwks_uri(Body :: binary()) -> string().
+parse_discovery_jwks_uri(Body) ->
+    Discovery = try jose:decode(Body)
+                catch _:_ -> throw({invalid_discovery, not_json})
+                end,
+    case Discovery of
+        #{<<"jwks_uri">> := JwksUri} when is_binary(JwksUri) ->
+            binary_to_list(JwksUri);
+        _ ->
+            throw({invalid_discovery, no_jwks_uri})
     end.
 
 -spec fetch_jwks(IssuerProps :: map()) ->
@@ -401,9 +407,7 @@ fetch_jwks(IssuerProps) ->
 fetch_jwks_from_url(URL, IssuerProps) ->
     try
         TimeoutMs = maps:get(jwks_uri_http_timeout_ms, IssuerProps),
-        ConnectOptions = extract_connect_options(URL, IssuerProps),
-        case rest_utils:request(<<"jwks">>, URL, "GET", [], <<>>, TimeoutMs,
-                                [{connect_options, ConnectOptions}]) of
+        case request_jwks(URL, IssuerProps, TimeoutMs) of
             {ok, {{200, _}, RespHeaders, Bin}} ->
                 LowercaseHeaders = [{string:lowercase(K), V} ||
                                        {K, V} <- RespHeaders],
@@ -424,6 +428,14 @@ fetch_jwks_from_url(URL, IssuerProps) ->
         throw:Error ->
             ?log_error("Failed to get JWKS from ~p.~nReason: ~p", [URL, Error]),
             {error, Error}
+    end.
+
+request_jwks(URL, IssuerProps, TimeoutMs) ->
+    try
+        Opts = extract_connect_options(URL, IssuerProps),
+        rest_utils:request(<<"jwks">>, URL, "GET", [], <<>>, TimeoutMs,
+                           [{connect_options, Opts}])
+    catch _:_ -> throw({bad_jwks_uri, URL})
     end.
 
 -spec fetch_and_cache_jwks(IssuerProps :: map()) ->
@@ -1104,6 +1116,41 @@ slow_fetch_miss_test() ->
         ?assertEqual(1, Fetches())
     after
         catch gen_server:stop(jwt_cache),
+        meck:unload()
+    end.
+
+bad_discovery_test() ->
+    fake_ns_config:setup(),
+    fake_chronicle_kv:setup(),
+    fake_chronicle_kv:setup_cluster_compat_version(?VERSION_85),
+    fake_ns_config:update_snapshot({jwt_cache, jwks_min_fetch_interval_ms}, 0),
+    meck:new(rest_utils, [passthrough]),
+    Props = #{name => <<"discovery">>,
+              public_key_source => jwks_uri,
+              signing_algorithm => 'ES256',
+              jwks_uri_http_timeout_ms => 5000,
+              oidc_settings =>
+                  #{oidc_discovery_uri =>
+                        <<"https://idp.example/.well-known/"
+                          "openid-configuration">>,
+                    http_timeout_ms => 5000,
+                    tls_verify_peer => false}},
+
+    try
+        {ok, Pid} = jwt_cache:start_link(),
+        Ok = fun(Body) -> {ok, {{200, []}, [], Body}} end,
+        meck:expect(rest_utils, request, 7,
+                    meck:seq([Ok(<<"<html></html>">>),
+                              Ok(<<"{\"issuer\": \"x\"}">>),
+                              Ok(<<"{\"jwks_uri\": \"ftp://x/jwks\"}">>)])),
+        {error, _} = get_jwk(Props, <<"kid">>),
+        {error, _} = get_jwk(Props, <<"kid">>),
+        {error, _} = get_jwk(Props, <<"kid">>),
+        ?assertEqual(Pid, whereis(jwt_cache))
+    after
+        catch gen_server:stop(jwt_cache),
+        fake_chronicle_kv:teardown(),
+        fake_ns_config:teardown(),
         meck:unload()
     end.
 
