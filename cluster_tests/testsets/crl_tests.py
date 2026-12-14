@@ -5121,6 +5121,55 @@ class CRLBadCRLTests(testlib.BaseTestSet):
                 testlib.delete(
                     node, f'/pools/default/trustedCAs/{ca_id}')
 
+    def url_multiple_crls_test(self):
+        """A URL serving several CRLs is rejected, even when each of them is
+        valid; the CRL in use, if any, is kept."""
+        node = self.cluster.connected_nodes[0]
+        ca1_pem, ca1_key_pem = generate_root_ca(common_name='Test Bundle CA 1')
+        ca2_pem, ca2_key_pem = generate_root_ca(common_name='Test Bundle CA 2')
+        ca_ids = load_multiple_cas(node, [ca1_pem, ca2_pem])
+        crl1 = generate_crl(ca1_pem, ca1_key_pem, [])
+        crl2 = generate_crl(ca2_pem, ca2_key_pem, [])
+        try:
+            with CRLHttpServer() as srv:
+                srv.set_content((crl1 + crl2).encode())
+                set_crl_settings(self.cluster,
+                                 policy_per_scope={'clientAuth': 'Disabled',
+                                                   'nodeToNode': 'Disabled'},
+                                 urls=[srv.url])
+                result = reload_crl(node)
+                assert_crl_file_load_error(
+                    result, srv.url,
+                    expected_cache_status='notLoaded',
+                    expected_reload_result='failed',
+                    expected_error_num=1,
+                    expected_error='Expected one CRL, got 2')
+
+                srv.set_content(crl1.encode())
+                result = reload_crl(node)
+                assert_crl_file_load_error(result, srv.url,
+                                           expected_cache_status='active',
+                                           expected_reload_result='loaded',
+                                           expected_error_num=0)
+
+                srv.set_content((crl1 + crl2).encode())
+                result = reload_crl(node)
+                assert_crl_file_load_error(
+                    result, srv.url,
+                    expected_cache_status='active',
+                    expected_reload_result='failed',
+                    expected_error_num=1,
+                    expected_error='Expected one CRL, got 2')
+        finally:
+            set_crl_settings(
+                self.cluster,
+                policy_per_scope={'clientAuth': 'Disabled',
+                                  'nodeToNode': 'Disabled'},
+                urls=[])
+            for ca_id in ca_ids:
+                testlib.delete(
+                    node, f'/pools/default/trustedCAs/{ca_id}')
+
 
 # =============================================================================
 # Go service TLS listeners (clientAuth scope)

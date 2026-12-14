@@ -1709,6 +1709,8 @@ format_load_errors({etag_save, Reason}) ->
     [misc:format_bin("Failed to save etag file: ~p", [Reason])];
 format_load_errors({invalid_crl, _}) ->
     [<<"Invalid CRL">>];
+format_load_errors({not_single_crl, N}) ->
+    [misc:format_bin("Expected one CRL, got ~b", [N])];
 format_load_errors(Other) ->
     [misc:format_bin("Unexpected error. Reason: ~p", [Other])].
 
@@ -2482,6 +2484,11 @@ install_url_crl(URL, Name, CrlPath, Body, NewETag, CurETag, TS, TrustedCAs,
     AllowExpired = ?get_param(allow_expired_crls, false),
     maybe
         {ok, Results} ?= decode_and_verify_crl(Body, TrustedCAs, AllowExpired),
+        %% RFC 5280 4.2.1.13: a CRL URL serves a single CRL.
+        ok ?= case Results of
+                  [_] -> ok;
+                  _   -> {error, {not_single_crl, length(Results)}}
+              end,
         Bad = [R || R <- Results, R#entry_result.result =/= ok],
         ok ?= case Bad of
                   [] -> ok;
