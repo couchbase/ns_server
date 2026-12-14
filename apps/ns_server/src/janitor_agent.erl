@@ -668,9 +668,9 @@ release_file_based_rebalance_snapshot(Bucket, Rebalancer, Node, VBucket) ->
                         infinity).
 
 import_snapshot_deks(Bucket, Rebalancer, Node, VBucket) ->
-    ok = rebalance_call(Rebalancer, Bucket, Node,
-                        {import_snapshot_deks, VBucket},
-                        infinity).
+    rebalance_call(Rebalancer, Bucket, Node,
+                   {import_snapshot_deks, VBucket},
+                   infinity).
 
 wait_dcp_data_move(Bucket, Rebalancer, MasterNode, ReplicaNodes, VBucket) ->
     rebalance_call(Rebalancer, Bucket, MasterNode,
@@ -1769,8 +1769,8 @@ import_snapshot_deks(Bucket, VBucket) ->
                                            binary_to_list(SnapshotUUID),
                                            binary_to_list(_)])),
             AllPaths = [FullPath(K) || K <- Deks],
-            ok = cb_cluster_secrets:import_dek_files({bucketDek, BucketUUID},
-                                                     AllPaths, infinity)
+            cb_cluster_secrets:import_dek_files({bucketDek, BucketUUID},
+                                                AllPaths, infinity)
     end.
 
 -ifdef(TEST).
