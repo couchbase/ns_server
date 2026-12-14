@@ -5171,6 +5171,113 @@ class CRLBadCRLTests(testlib.BaseTestSet):
                     node, f'/pools/default/trustedCAs/{ca_id}')
 
 
+    def url_crl_replacement_test(self):
+        """A URL may only serve a later issue of the CRL loaded from it before
+        (MB-76173): from the same CA, of the same kind, not older - by CRL
+        Number first, then thisUpdate.  Otherwise the CRL in use is kept, so a
+        revoked cert stays revoked."""
+        node = self.cluster.connected_nodes[0]
+        # Subjects of their own, so that no other CRL matches them by issuer.
+        ca_pem, ca_key_pem = generate_root_ca(common_name='Test Rollback CA')
+        other_ca_pem, other_ca_key_pem = generate_root_ca(
+            common_name='Test Rollback Other CA')
+        ca_ids = load_multiple_cas(node, [ca_pem, other_ca_pem])
+        cert_pem, _ = generate_client_cert_cn(ca_pem, ca_key_pem,
+                                              'rollback-user')
+        cert_b64 = cert_pem_to_b64_der(cert_pem)
+        srv = CRLHttpServer()
+
+        def validate():
+            r = crl_test_validate(self.cluster, policy='Require',
+                                  certs=[cert_b64])
+            return r['results'][0]['status']
+
+        def crl_numbers(result):
+            f = next(f for f in crl_file_statuses(result)
+                     if f.get('filename') == srv.url)
+            return [e['crlNumber'] for e in f['entries']]
+
+        def assert_loaded(crl_pem, crl_num):
+            srv.set_content(crl_pem.encode())
+            result = reload_crl(node)
+            assert_crl_file_load_error(result, srv.url,
+                                       expected_cache_status='active',
+                                       expected_reload_result='loaded',
+                                       expected_error_num=0)
+            testlib.assert_eq(crl_numbers(result), [crl_num])
+
+        def assert_rejected(crl_pem, expected_error, in_use_num):
+            _, failed0 = _crl_load_counters(node)
+            srv.set_content(crl_pem.encode())
+            result = reload_crl(node)
+            assert_crl_file_load_error(result, srv.url,
+                                       expected_cache_status='active',
+                                       expected_reload_result='failed',
+                                       expected_error_num=1,
+                                       expected_error=expected_error)
+            testlib.assert_eq(crl_numbers(result), [in_use_num])
+            _, failed1 = _crl_load_counters(node)
+            assert failed1 >= failed0 + 1, \
+                f'rejected CRL not counted as failed ({failed0} -> {failed1})'
+
+        # Numbers grow in the order the CRLs are generated: v1 < v2 < v3.
+        this_update = _initial_this_update()
+        v1, v1_num = generate_crl_with_number(ca_pem, ca_key_pem, [],
+                                              this_update=this_update)
+        v2, v2_num = generate_crl_with_number(
+            ca_pem, ca_key_pem, [cert_pem],
+            this_update=_next_this_update(this_update))
+        # The newest CRL by number, though the oldest by thisUpdate.
+        v3, v3_num = generate_crl_with_number(
+            ca_pem, ca_key_pem, [],
+            this_update=this_update - datetime.timedelta(hours=1))
+        try:
+            with srv:
+                srv.set_content(v2.encode())
+                set_crl_settings(self.cluster,
+                                 policy_per_scope={'clientAuth': 'Disabled',
+                                                   'nodeToNode': 'Disabled'},
+                                 urls=[srv.url])
+                assert_loaded(v2, v2_num)
+                testlib.assert_eq(validate(), 'revoked', name='v2 in use')
+
+                # v1 predates the revocation: it must not replace v2.
+                assert_rejected(v1, 'is older than the CRL in use', v2_num)
+                testlib.assert_eq(validate(), 'revoked',
+                                  name='v1 served, v2 still in use')
+
+                # Each of these is newer by number, yet not a later issue of
+                # the CRL in use.
+                delta = generate_delta_crl(ca_pem, ca_key_pem, v2_num, [])
+                assert_rejected(delta, 'not a later issue of the CRL in use',
+                                v2_num)
+                other = generate_crl(other_ca_pem, other_ca_key_pem, [])
+                assert_rejected(other, 'not a later issue of the CRL in use',
+                                v2_num)
+                testlib.assert_eq(validate(), 'revoked',
+                                  name='v2 still in use')
+
+                # A higher CRL Number wins over an older thisUpdate.
+                assert_loaded(v3, v3_num)
+                testlib.assert_eq(validate(), 'good', name='v3 in use')
+
+                # Removing the URL forgets its CRL, so adding it back takes
+                # whatever it serves.
+                set_crl_settings(self.cluster, urls=[])
+                srv.set_content(v1.encode())
+                set_crl_settings(self.cluster, urls=[srv.url])
+                assert_loaded(v1, v1_num)
+        finally:
+            set_crl_settings(
+                self.cluster,
+                policy_per_scope={'clientAuth': 'Disabled',
+                                  'nodeToNode': 'Disabled'},
+                urls=[])
+            for ca_id in ca_ids:
+                testlib.delete(
+                    node, f'/pools/default/trustedCAs/{ca_id}')
+
+
 # =============================================================================
 # Go service TLS listeners (clientAuth scope)
 # =============================================================================
