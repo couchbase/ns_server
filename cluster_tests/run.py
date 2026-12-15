@@ -98,7 +98,8 @@ from testsets import \
     rogue_node_ejection_tests, \
     oidc_tests, \
     leave_marker_startup_tests, \
-    bucket_flush_tests
+    bucket_flush_tests, \
+    tls_settings_tests
 
 tmp_cluster_dir = os.path.join(testlib.get_cluster_test_dir(),
                                "test_cluster_data")
