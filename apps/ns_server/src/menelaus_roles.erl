@@ -153,6 +153,7 @@ default_roles_85() ->
        {[admin, users], [read]},
        {[admin, logs], none},
        {[admin, event], none},
+       {[admin, internal], none},
        {[admin, metakv], none},
        {[admin, settings, metrics], none},
        {[admin, catalogs], none},
@@ -185,6 +186,7 @@ default_roles_85() ->
        {[admin, users], [read]},
        {[admin, logs], none},
        {[admin, event], none},
+       {[admin, internal], none},
        {[admin, metakv], none},
        {[admin, settings, metrics], none},
        {[admin, catalogs], none},
@@ -219,6 +221,7 @@ default_roles_85() ->
        {[admin, credentials], none},
        {[admin, logs], none},
        {[admin, event], none},
+       {[admin, internal], none},
        {[admin, metakv], none},
        {[admin, settings, metrics], none},
        {[admin, catalogs], none},
@@ -253,6 +256,7 @@ default_roles_85() ->
        {[admin, credentials], none},
        {[admin, logs], none},
        {[admin, event], none},
+       {[admin, internal], none},
        {[admin, metakv], none},
        {[admin, settings], none},
        {[admin, catalogs], none},
@@ -2602,6 +2606,10 @@ security_admin_test__() ->
     ?assertEqual(false, is_allowed({[admin, event], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, event], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, metakv], write}, Roles)),
+    ?assertEqual(false,
+                 is_allowed({[admin, internal, metakv2], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, index], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, stats], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, other], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], read}, Roles)),
@@ -2626,6 +2634,10 @@ ro_security_admin_test__() ->
     ?assertEqual(false, is_allowed({[admin, event], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, event], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, metakv], write}, Roles)),
+    ?assertEqual(false,
+                 is_allowed({[admin, internal, metakv2], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, index], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, stats], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, other], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], read}, Roles)),
@@ -2654,6 +2666,10 @@ user_admin_local_test__() ->
     ?assertEqual(false, is_allowed({[admin, event], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, event], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, metakv], write}, Roles)),
+    ?assertEqual(false,
+                 is_allowed({[admin, internal, metakv2], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, index], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, stats], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, other], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], read}, Roles)),
@@ -2682,6 +2698,10 @@ user_admin_external_test__() ->
     ?assertEqual(false, is_allowed({[admin, event], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, event], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, metakv], write}, Roles)),
+    ?assertEqual(false,
+                 is_allowed({[admin, internal, metakv2], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, index], read}, Roles)),
+    ?assertEqual(false, is_allowed({[admin, internal, stats], read}, Roles)),
     ?assertEqual(false, is_allowed({[admin, other], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], write}, Roles)),
     ?assertEqual(false, is_allowed({[admin, settings, metrics], read}, Roles)),
@@ -2690,6 +2710,16 @@ user_admin_external_test__() ->
     ?assertEqual(true, is_allowed({[anything], read}, Roles)),
     ?assertEqual(false, is_allowed({[backup], read}, Roles)),
     ?assertEqual(false, is_allowed({[anything], write}, Roles)).
+
+pre_85_admin_roles_internal_test__() ->
+    lists:foreach(
+      fun (Role) ->
+              Roles = compile_roles([Role], menelaus_old_roles:roles_pre_85()),
+              ?assertEqual(false,
+                           is_allowed({[admin, internal, metakv2], read},
+                                      Roles))
+      end, [<<"security_admin">>, <<"ro_security_admin">>,
+            <<"user_admin_local">>, <<"user_admin_external">>]).
 
 %% Extracts all the role names and bucket argument (if applicable).
 extract_all_names(Roles) ->
@@ -3709,6 +3739,7 @@ default_profile_test_() ->
       fun ro_security_admin_test__/0,
       fun user_admin_local_test__/0,
       fun user_admin_external_test__/0,
+      fun pre_85_admin_roles_internal_test__/0,
       fun admin_event_metakv_permissions_test__/0,
       fun system_collections_write_permissions_test__/0,
       fun system_collections_read_permissions_test__/0,
