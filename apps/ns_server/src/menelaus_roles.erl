@@ -2440,49 +2440,47 @@ service_admin_with_credential_consumer_test__() ->
 %% on {credentials, _} (or grants security write unintentionally) will
 %% fail here with the offending role and op.
 credentials_access_matrix_test__() ->
-    Defs = roles() ++ internal_roles(),
-    %% {CredRead, CredWrite, Consume}; missing roles (e.g. backup_admin,
-    %% service_admin) default to all-false. Credential management lives
-    %% on the [admin, credentials] vertex: ro_security_admin gets read;
-    %% credential_admin and security_admin get read+write. Consume stays
-    %% on the parameterized credentials vertex.
-    Exceptions =
-        #{<<"admin">>               => {true,  true,  true},
-          <<"credential_admin">>    => {true,  true,  false},
-          <<"security_admin">>      => {true,  true,  false},
-          <<"ro_security_admin">>   => {true,  false, false},
-          <<"credential_consumer">> => {false, false, true}},
-    lists:foreach(
-      fun ({Name, ParamDefs, _Props, _Perms}) ->
-              RoleSpec = case ParamDefs of
-                             [] -> Name;
-                             _  -> {Name, [any || _ <- ParamDefs]}
-                         end,
-              Compiled = compile_roles([RoleSpec], Defs),
-              {ER, EW, EC} =
-                  maps:get(Name, Exceptions, {false, false, false}),
-              Check =
-                  fun (Permission, Op, Expected) ->
-                          Actual = is_allowed({Permission, Op}, Compiled),
-                          ?assertEqual({Name, Op, Expected},
-                                       {Name, Op, Actual})
-                  end,
-              Check([admin, credentials], read, ER),
-              Check([admin, credentials], write, EW),
-              Check([{credentials, "test"}], consume, EC)
-      end, Defs).
+    Read = {[admin, credentials], read},
+    Write = {[admin, credentials], write},
+    Consume = {[{credentials, "test"}], consume},
+    %% Credential management lives on the [admin, credentials] vertex;
+    %% consume stays on the parameterized credentials vertex.
+    check_access_matrix(
+      roles() ++ internal_roles(), [Read, Write, Consume],
+      #{<<"admin">>               => all,
+        <<"credential_admin">>    => [Read, Write],
+        <<"security_admin">>      => [Read, Write],
+        <<"ro_security_admin">>   => [Read],
+        <<"credential_consumer">> => [Consume]}).
 
 catalog_admin_access_matrix_test__() ->
-    Defs = roles() ++ internal_roles(),
-    %% {Read, Write}; missing roles default to all-false.
-    Exceptions =
-        #{<<"admin">>                     => {true, true},
-          <<"ro_admin">>                  => {true, false},
-          <<"cluster_admin">>             => {true, true},
-          <<"service_admin">>             => {true, true},
-          <<"backup_admin">>              => {true, false},
-          <<"external_catalog_reader">>   => {true, false},
-          <<"external_catalog_admin">>    => {true, true}},
+    Read = {[admin, catalogs], read},
+    check_access_matrix(
+      roles() ++ internal_roles(), [Read, {[admin, catalogs], write}],
+      #{<<"admin">>                   => all,
+        <<"ro_admin">>                => [Read],
+        <<"cluster_admin">>           => all,
+        <<"service_admin">>           => all,
+        <<"backup_admin">>            => [Read],
+        <<"external_catalog_reader">> => [Read],
+        <<"external_catalog_admin">>  => all}).
+
+catalog_access_matrix_test__() ->
+    Perm = fun (Op) -> {[{catalog, "test_catalog"}, n1ql, Op], execute} end,
+    check_access_matrix(
+      roles() ++ internal_roles(),
+      [Perm(Op) || Op <- [select, update, insert, delete]],
+      #{<<"admin">>                         => all,
+        <<"service_admin">>                 => all,
+        <<"query_select_external_catalog">> => [Perm(select)],
+        <<"query_update_external_catalog">> => [Perm(update)],
+        <<"query_insert_external_catalog">> => [Perm(insert)],
+        <<"query_delete_external_catalog">> => [Perm(delete)]}).
+
+%% Checks every role in Defs against each of Permissions. A role is
+%% allowed only the permissions Exceptions lists for it (all, or a list),
+%% so a new role with a catch-all grant fails with the role and permission.
+check_access_matrix(Defs, Permissions, Exceptions) ->
     lists:foreach(
       fun ({Name, ParamDefs, _Props, _Perms}) ->
               RoleSpec = case ParamDefs of
@@ -2490,55 +2488,18 @@ catalog_admin_access_matrix_test__() ->
                              _  -> {Name, [any || _ <- ParamDefs]}
                          end,
               Compiled = compile_roles([RoleSpec], Defs),
-              {ER, EW} =
-                  maps:get(Name, Exceptions, {false, false}),
-              Check =
-                  fun (Op, Expected) ->
-                          Actual = is_allowed(
-                                     {[admin, catalogs], Op}, Compiled),
-                          ?assertEqual({Name, Op, Expected},
-                                       {Name, Op, Actual})
-                  end,
-              Check(read, ER),
-              Check(write, EW)
-      end, Defs).
-
-catalog_access_matrix_test__() ->
-    Defs = roles() ++ internal_roles(),
-    %% {Read, Write, Consume}; missing roles default to all-false.
-    Exceptions =
-        #{<<"admin">> => [select, update, insert, delete],
-          <<"service_admin">> => [select, update, insert, delete],
-          <<"query_select_external_catalog">> => [select],
-          <<"query_update_external_catalog">> => [update],
-          <<"query_insert_external_catalog">> => [insert],
-          <<"query_delete_external_catalog">> => [delete]},
-    lists:foreach(
-      fun(Param) ->
+              Allowed = case maps:get(Name, Exceptions, []) of
+                            all -> Permissions;
+                            L -> L
+                        end,
               lists:foreach(
-                fun ({Name, ParamDefs, _Props, _Perms}) ->
-                        RoleSpec =
-                            case ParamDefs of
-                                [] -> Name;
-                                _  -> {Name, [any || _ <- ParamDefs]}
-                            end,
-                        Compiled = compile_roles([RoleSpec], Defs),
-                        AllowedParams = maps:get(Name, Exceptions, []),
-                        ER = proplists:is_defined(Param, AllowedParams),
-                        Check =
-                            fun (Op, Expected) ->
-                                    Actual = is_allowed(
-                                               {[{catalog, "test_catalog"},
-                                                 n1ql, Param],
-                                                Op},
-                                               Compiled),
-                                    ?assertEqual({Name, Op, Expected},
-                                                 {Name, Op, Actual})
-                            end,
-                        Check(execute, ER)
-                end, Defs)
-      end, [select, update, insert, delete]).
-
+                fun (Permission) ->
+                        Expected = lists:member(Permission, Allowed),
+                        Actual = is_allowed(Permission, Compiled),
+                        ?assertEqual({Name, Permission, Expected},
+                                     {Name, Permission, Actual})
+                end, Permissions)
+      end, Defs).
 cluster_admin_test__() ->
     Roles = compile_roles([<<"cluster_admin">>], roles()),
     ?assertEqual(true, is_allowed({[settings, metrics], any}, Roles)),
@@ -2711,15 +2672,22 @@ user_admin_external_test__() ->
     ?assertEqual(false, is_allowed({[backup], read}, Roles)),
     ?assertEqual(false, is_allowed({[anything], write}, Roles)).
 
-pre_85_admin_roles_internal_test__() ->
+%% Internal permissions are for internal users only. This guards against
+%% future drift: a new role with a catch-all grant that forgets to deny
+%% [admin, internal] will fail here with the offending role and permission.
+internal_access_matrix_test__() ->
+    Metakv2 = {[admin, internal, metakv2], read},
+    Stats = {[admin, internal, stats], read},
+    Permissions = [{[admin, internal], read}, {[admin, internal], write},
+                   Metakv2, Stats],
     lists:foreach(
-      fun (Role) ->
-              Roles = compile_roles([Role], menelaus_old_roles:roles_pre_85()),
-              ?assertEqual(false,
-                           is_allowed({[admin, internal, metakv2], read},
-                                      Roles))
-      end, [<<"security_admin">>, <<"ro_security_admin">>,
-            <<"user_admin_local">>, <<"user_admin_external">>]).
+      check_access_matrix(_, Permissions,
+                          #{<<"admin">>          => all,
+                            <<"service_admin">>  => all,
+                            <<"metakv2_access">> => [Metakv2],
+                            <<"stats_reader">>   => [Stats]}),
+      [roles() ++ internal_roles(),
+       menelaus_old_roles:roles_pre_85() ++ internal_roles()]).
 
 %% Extracts all the role names and bucket argument (if applicable).
 extract_all_names(Roles) ->
@@ -3729,6 +3697,7 @@ default_profile_test_() ->
       fun service_admin_test__/0,
       fun service_admin_with_credential_consumer_test__/0,
       fun credentials_access_matrix_test__/0,
+      fun internal_access_matrix_test__/0,
       fun catalog_admin_access_matrix_test__/0,
       fun catalog_access_matrix_test__/0,
       fun cluster_admin_test__/0,
@@ -3739,7 +3708,6 @@ default_profile_test_() ->
       fun ro_security_admin_test__/0,
       fun user_admin_local_test__/0,
       fun user_admin_external_test__/0,
-      fun pre_85_admin_roles_internal_test__/0,
       fun admin_event_metakv_permissions_test__/0,
       fun system_collections_write_permissions_test__/0,
       fun system_collections_read_permissions_test__/0,
