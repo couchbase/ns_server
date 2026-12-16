@@ -54,6 +54,11 @@
 -define(RECONCILE_RETRY_INTERVAL_MS, ?get_param(retry_interval_ms, 60000)).
 -define(URL_FETCH_TIMEOUT_MS, ?get_timeout(url_fetch_timeout_ms, 30000)).
 -define(URL_RETRY_INTERVAL_MS, ?get_param(url_retry_interval_ms, 60000)).
+%% Removing a URL deletes the CRL loaded from it, so nothing is left to compare
+%% the next download with (see check_url_crl/3).
+-define(URL_CRL_RESET_HINT,
+        "If this is expected, remove the URL from the CRL settings and add "
+        "it back").
 
 %% CRL and CRL-entry extensions that may be marked critical.  RFC 5280 §5.2
 %% says a CRL carrying a critical extension the application cannot process must
@@ -1709,6 +1714,20 @@ format_load_errors({etag_save, Reason}) ->
     [misc:format_bin("Failed to save etag file: ~p", [Reason])];
 format_load_errors({invalid_crl, _}) ->
     [<<"Invalid CRL">>];
+format_load_errors({not_single_crl, N}) ->
+    [misc:format_bin("Expected one CRL, got ~b", [N])];
+format_load_errors({crl_changed, Cached, New}) ->
+    [misc:format_bin("CRL issued by '~s' is not a later issue of the CRL in "
+                     "use, issued by '~s': the issuer, the issuing "
+                     "distribution point or the kind (full or delta) "
+                     "differs. ~s",
+                     [crl_issuer_text(New), crl_issuer_text(Cached),
+                      ?URL_CRL_RESET_HINT])];
+format_load_errors({older_crl, Cached, New}) ->
+    [misc:format_bin("CRL issued by '~s' (~s) is older than the CRL in use "
+                     "(~s). ~s",
+                     [crl_issuer_text(New), crl_version_text(New),
+                      crl_version_text(Cached), ?URL_CRL_RESET_HINT])];
 format_load_errors(Other) ->
     [misc:format_bin("Unexpected error. Reason: ~p", [Other])].
 
@@ -2296,6 +2315,20 @@ entry_error_text(#entry_result{result = {error, Reason}, issuer = Issuer}) ->
     Detail = reason_string(Reason),
     iolist_to_binary([<<"Entry issued by '">>, IssuerStr, <<"': ">>, Detail]).
 
+crl_issuer_text(#entry_result{issuer = Issuer}) ->
+    ns_server_cert:format_name(Issuer).
+
+crl_version_text(#entry_result{crl_number = Num, this_update = TU}) ->
+    NumStr = case Num of
+                 undefined -> "none";
+                 _         -> integer_to_list(Num)
+             end,
+    TUStr = case TU of
+                undefined -> <<"none">>;
+                _         -> menelaus_util:format_server_time(TU)
+            end,
+    io_lib:format("CRL Number ~s, thisUpdate ~s", [NumStr, TUStr]).
+
 -spec reason_string(term()) -> binary().
 reason_string(crl_expired)            -> <<"CRL expired">>;
 reason_string(crl_not_yet_valid)      -> <<"CRL not yet valid">>;
@@ -2463,8 +2496,8 @@ fetch_one_url(URL, TS, Force, TrustedCAs,
 
 %% Peer verification is disabled to avoid a chicken-and-egg problem: fully
 %% verifying the server certificate would need a CRL, possibly the very one
-%% being downloaded. It is safe because the CRL is signed, and its signature
-%% is checked against the trusted CAs before it is installed.
+%% being downloaded. The CRL's signature, checked against the trusted CAs,
+%% proves who issued it; check_url_crl/3 makes sure it is the right one.
 url_fetch_options("https://" ++ _) ->
     [{connect_options, [{verify, verify_none}]}];
 url_fetch_options(_) ->
@@ -2482,11 +2515,17 @@ install_url_crl(URL, Name, CrlPath, Body, NewETag, CurETag, TS, TrustedCAs,
     AllowExpired = ?get_param(allow_expired_crls, false),
     maybe
         {ok, Results} ?= decode_and_verify_crl(Body, TrustedCAs, AllowExpired),
+        %% RFC 5280 4.2.1.13: a CRL URL serves a single CRL.
+        {ok, New} ?= case Results of
+                         [R0] -> {ok, R0};
+                         _    -> {error, {not_single_crl, length(Results)}}
+                     end,
         Bad = [R || R <- Results, R#entry_result.result =/= ok],
         ok ?= case Bad of
                   [] -> ok;
                   [_ | _] -> {error, {bad_crl_entries, Bad}}
               end,
+        ok ?= check_url_crl(CrlPath, New, TrustedCAs),
         {ok, Checksum} ?= add_to_cache(url, Name, Body, Results,
                                        trusted_cas_version(TrustedCAs)),
         Errors = case write_etag(CrlPath, NewETag) of
@@ -2515,6 +2554,70 @@ install_url_crl(URL, Name, CrlPath, Body, NewETag, CurETag, TS, TrustedCAs,
                                            errors = ErrorStrings},
             State#state{url_file_state = maps:put(URL, ErrStatus, UrlFS)}
     end.
+
+%% Anyone who can answer the request can serve a CRL from a URL, and every CRL
+%% a CA has issued is just as validly signed.  An older one would make the
+%% certificates revoked since good again; another of the CA's CRLs (another
+%% partition, or a delta in place of the base) would drop the revocations this
+%% one holds.  So a download must be a later issue of the CRL loaded from the
+%% same URL before.  A cached CRL from a CA no longer trusted is not compared
+%% with: that CA's certificates are refused anyway.  An expired one is.
+-spec check_url_crl(file:filename_all(), entry_result(), [binary()]) ->
+          ok | {error, {crl_changed | older_crl, entry_result(),
+                        entry_result()}}.
+check_url_crl(CrlPath, New, TrustedCAs) ->
+    Cached = [R || Der <- cb_crl_cache:get_file_crls(CrlPath),
+                   {ok, Rs} <- [decode_and_verify_crl(Der, TrustedCAs, true)],
+                   #entry_result{result = ok} = R <- Rs],
+    check_replaces(Cached, New).
+
+-spec check_replaces([entry_result()], entry_result()) ->
+          ok | {error, {crl_changed | older_crl, entry_result(),
+                        entry_result()}}.
+check_replaces([], _New) ->
+    ok;
+check_replaces([Cached], New) ->
+    case {crl_key(Cached) =:= crl_key(New), is_older(New, Cached)} of
+        {false, _}    -> {error, {crl_changed, Cached, New}};
+        {true, true}  -> {error, {older_crl, Cached, New}};
+        {true, false} -> ok
+    end.
+
+%% Besides the issuer, tells apart the CRLs one issuer publishes side by side:
+%% partitions (each names its own IssuingDistributionPoint) and a base CRL vs
+%% its delta CRLs.
+crl_key(#entry_result{issuer = Issuer, der = Der}) ->
+    #'CertificateList'{tbsCertList = TBS} =
+        public_key:der_decode('CertificateList', Der),
+    Exts = case TBS#'TBSCertList'.crlExtensions of
+               asn1_NOVALUE -> [];
+               E            -> E
+           end,
+    IDP = case pubkey_cert:select_extension(
+                 ?'id-ce-issuingDistributionPoint', Exts) of
+              undefined                   -> undefined;
+              #'Extension'{extnValue = V} -> iolist_to_binary(V)
+          end,
+    IsDelta = pubkey_cert:select_extension(?'id-ce-deltaCRLIndicator',
+                                           Exts) =/= undefined,
+    {public_key:pkix_normalize_name(Issuer), IDP, IsDelta}.
+
+%% The CRL Number decides: RFC 5280 5.2.3 defines it to tell which CRL
+%% supersedes another.  thisUpdate is only the CA's clock, which can be set
+%% back, so it is compared only when the numbers can't tell.  A thisUpdate
+%% that could not be read counts as older than any other, as in
+%% cb_crl:crl_order_key/1.
+-spec is_older(entry_result(), entry_result()) -> boolean().
+is_older(#entry_result{crl_number = N1}, #entry_result{crl_number = N2})
+  when is_integer(N1), is_integer(N2), N1 =/= N2 ->
+    N1 < N2;
+is_older(#entry_result{this_update = undefined},
+         #entry_result{this_update = T2}) ->
+    T2 =/= undefined;
+is_older(#entry_result{}, #entry_result{this_update = undefined}) ->
+    false;
+is_older(#entry_result{this_update = T1}, #entry_result{this_update = T2}) ->
+    T1 < T2.
 
 %% Try PEM first; public_key:pem_decode/1 returns [] for non-PEM input so
 %% calling it on a DER binary is safe.  It does raise, however, if the input
@@ -3071,5 +3174,102 @@ rollback_skips_superseded_t() ->
     fake_chronicle_kv:update_snapshot(?CRL_FILES_KEY, #{<<"a.pem">> => Other}),
     ?assertEqual(ok, rollback_uploaded_file("a.pem", New, {ok, Old})),
     ?assertEqual(#{<<"a.pem">> => Other}, get_crl_files_metadata()).
+
+%% Kind is {IDP, IsDelta}: what the CRL's DER says besides the fields of the
+%% entry.  The DER is not signed; nothing here verifies it.
+test_entry(CN, {IDP, IsDelta}, Num, ThisUpdate) ->
+    Issuer = {rdnSequence, [[#'AttributeTypeAndValue'{
+                                type = ?'id-at-commonName',
+                                value = {utf8String, CN}}]]},
+    Alg = #'AlgorithmIdentifier'{algorithm = ?'sha256WithRSAEncryption',
+                                 parameters = asn1_NOVALUE},
+    Exts = [#'Extension'{extnID = ?'id-ce-issuingDistributionPoint',
+                         critical = true, extnValue = IDP}
+            || IDP =/= undefined] ++
+           [#'Extension'{extnID = ?'id-ce-deltaCRLIndicator',
+                         critical = true, extnValue = <<2, 1, 1>>}
+            || IsDelta],
+    TBS = #'TBSCertList'{version = v2, signature = Alg, issuer = Issuer,
+                         thisUpdate = {utcTime, "261207220000Z"},
+                         nextUpdate = asn1_NOVALUE,
+                         revokedCertificates = asn1_NOVALUE,
+                         crlExtensions = case Exts of
+                                             [] -> asn1_NOVALUE;
+                                             _  -> Exts
+                                         end},
+    Der = public_key:der_encode('CertificateList',
+                                #'CertificateList'{tbsCertList = TBS,
+                                                   signatureAlgorithm = Alg,
+                                                   signature = <<0>>}),
+    #entry_result{result = ok, issuer = Issuer, der = Der,
+                  this_update = ThisUpdate, next_update = undefined,
+                  crl_number = Num}.
+
+is_older_test() ->
+    T1 = {{2026, 12, 7}, {22, 31, 0}},
+    T2 = {{2026, 12, 7}, {22, 56, 0}},
+    E = fun (Num, TU) -> test_entry(<<"CA">>, {undefined, false}, Num, TU) end,
+    ?assert(is_older(E(1, T1), E(2, T2))),
+    ?assertNot(is_older(E(2, T2), E(1, T1))),
+    %% The number wins over thisUpdate, whichever way they disagree.
+    ?assertNot(is_older(E(2, T1), E(1, T2))),
+    ?assert(is_older(E(1, T2), E(2, T1))),
+    %% thisUpdate decides when the numbers can't.
+    ?assert(is_older(E(5, T1), E(5, T2))),
+    ?assertNot(is_older(E(5, T1), E(5, T1))),
+    ?assert(is_older(E(undefined, T1), E(2, T2))),
+    ?assert(is_older(E(1, T1), E(undefined, T2))),
+    ?assertNot(is_older(E(undefined, T2), E(undefined, T1))),
+    %% A CRL with nothing to compare by loses to one with something.
+    ?assert(is_older(E(undefined, undefined), E(2, T2))),
+    ?assertNot(is_older(E(2, T2), E(undefined, undefined))),
+    ?assert(is_older(E(5, undefined), E(5, T1))),
+    ?assertNot(is_older(E(5, T1), E(5, undefined))),
+    ?assertNot(is_older(E(undefined, undefined), E(undefined, undefined))).
+
+check_replaces_test() ->
+    T = {{2026, 12, 7}, {22, 0, 0}},
+    Full = {undefined, false},
+    Delta = {undefined, true},
+    PartA = {<<"idp-a">>, false},
+    PartB = {<<"idp-b">>, false},
+    E = fun (Kind, Num) -> test_entry(<<"CA">>, Kind, Num, T) end,
+    Check = fun (Cached, New) ->
+                    case check_replaces(Cached, New) of
+                        ok -> ok;
+                        {error, {Reason, Cached0, New}} ->
+                            [Cached0] = Cached,
+                            Reason
+                    end
+            end,
+    %% Nothing loaded from the URL yet.
+    ?assertEqual(ok, Check([], E(Full, 1))),
+    ?assertEqual(ok, Check([E(Full, 1)], E(Full, 2))),
+    ?assertEqual(ok, Check([E(Full, 2)], E(Full, 2))),
+    ?assertEqual(older_crl, Check([E(Full, 2)], E(Full, 1))),
+    ?assertEqual(ok, Check([E(PartA, 7)], E(PartA, 8))),
+    %% Another of the CA's CRLs, whatever its number: another partition, or
+    %% a delta in place of the base.
+    ?assertEqual(crl_changed, Check([E(PartA, 7)], E(PartB, 300))),
+    ?assertEqual(crl_changed, Check([E(Full, 100)], E(Delta, 105))),
+    ?assertEqual(crl_changed, Check([E(Full, 100)], E(PartA, 101))),
+    %% Another CA's CRL.
+    ?assertEqual(crl_changed, Check([test_entry(<<"CA1">>, Full, 1, T)],
+                                    test_entry(<<"CA2">>, Full, 2, T))).
+
+url_crl_error_text_test() ->
+    T1 = {{2026, 12, 7}, {22, 31, 0}},
+    T2 = {{2026, 12, 7}, {22, 56, 0}},
+    Cached = test_entry(<<"CA">>, {undefined, false}, 2, T2),
+    New = test_entry(<<"CA">>, {undefined, false}, undefined, T1),
+    Has = fun (Text, S) -> binary:match(Text, S) =/= nomatch end,
+    [Older] = format_load_errors({older_crl, Cached, New}),
+    ?assert(Has(Older, <<"older than the CRL in use">>)),
+    ?assert(Has(Older, <<"CRL Number none">>)),
+    ?assert(Has(Older, <<"CRL Number 2">>)),
+    ?assert(Has(Older, <<"remove the URL">>)),
+    [Changed] = format_load_errors({crl_changed, Cached, New}),
+    ?assert(Has(Changed, <<"not a later issue of the CRL in use">>)),
+    ?assert(Has(Changed, <<"remove the URL">>)).
 
 -endif.
