@@ -55,7 +55,7 @@ class CrashDumpTests(testlib.BaseTestSet):
         r = set_dir(self.cluster, self.dir)
         testlib.assert_eq(r, [])
         testlib.assert_eq(get_dir(self.cluster), self.dir)
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
         self.wait_for_saved_location(True)
         self.wait_for_effective_dirs(
             {n.hostname(): self.dir for n in self.cluster.connected_nodes})
@@ -63,13 +63,13 @@ class CrashDumpTests(testlib.BaseTestSet):
         r = set_dir(self.cluster, '')
         testlib.assert_eq(r, [])
         testlib.assert_eq(get_dir(self.cluster), None)
-        self.wait_for_dumps_in_dir(False)
+        self.wait_for_crash_dump_config_propagation(False)
         self.wait_for_saved_location(False)
         self.wait_for_effective_dirs(default_dirs(self.cluster))
 
     def missing_dir_test(self):
         set_dir(self.cluster, self.dir)
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
 
         # Unusable on all nodes, so it isn't saved
         missing = os.path.join(self.dir, 'missing')
@@ -78,7 +78,7 @@ class CrashDumpTests(testlib.BaseTestSet):
         testlib.assert_in(f"{KEY} - Directory {missing} can't be used on "
                           "nodes", r['errors'][0])
         testlib.assert_eq(get_dir(self.cluster), self.dir)
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
 
     def missing_dir_alert_test(self):
         removed = os.path.join(self.dir, 'removed')
@@ -86,7 +86,7 @@ class CrashDumpTests(testlib.BaseTestSet):
         os.mkdir(removed, 0o700)
         set_dir(self.cluster, removed)
         # Applying writes a probe file there, so wait for it to finish
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
         shutil.rmtree(removed)
         for node in self.cluster.connected_nodes:
             testlib.diag_eval(node, 'crash_dump_mgr ! apply_dir')
@@ -112,7 +112,7 @@ class CrashDumpTests(testlib.BaseTestSet):
     @tag(Tag.LowUrgency)
     def crash_dump_test(self):
         set_dir(self.cluster, self.dir)
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
         node = self.cluster.connected_nodes[0]
         expected = dump_name_re(node, 'ns_couchdb')
         old_pid = couchdb_os_pid(node)
@@ -150,15 +150,15 @@ class CrashDumpTests(testlib.BaseTestSet):
         testlib.poll_for_condition(
             lambda: couchdb_os_pid(node) not in [old_pid, None],
             sleep_time=0.5, attempts=60, msg='wait for ns_couchdb restart')
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
         self.cluster.wait_for_nodes_to_be_healthy()
         set_dir(self.cluster, '')
-        self.wait_for_dumps_in_dir(False)
+        self.wait_for_crash_dump_config_propagation(False)
 
     @tag(Tag.LowUrgency)
     def add_node_test(self):
         set_dir(self.cluster, self.dir)
-        self.wait_for_dumps_in_dir(True)
+        self.wait_for_crash_dump_config_propagation(True)
 
         new_node = self.cluster.disconnected_nodes()[0]
         self.cluster.add_node(new_node)
@@ -179,7 +179,7 @@ class CrashDumpTests(testlib.BaseTestSet):
         self.wait_for_effective_dirs(
             {n.hostname(): self.dir for n in self.cluster.connected_nodes})
 
-    def wait_for_dumps_in_dir(self, expected):
+    def wait_for_crash_dump_config_propagation(self, expected):
         # Counts the local VMs (babysitter, ns_server, ns_couchdb) that write
         # crash dumps to self.dir
         code = ('Nodes = [ns_server:get_babysitter_node(), node(), '
