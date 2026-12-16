@@ -654,7 +654,21 @@ is_allowed_setting(OpType, Req, K0) ->
                false ->
                    ok
            end
+       end,
+       fun () ->
+           case (OpType =/= get) andalso security_policy_settings(K) of
+               true ->
+                   menelaus_util:require_permission(
+                     Req, {[admin, security], write});
+               false ->
+                   ok
+           end
        end]).
+
+security_policy_settings([internal_ssl_minimum_protocol]) -> true;
+security_policy_settings([{cert, use_sha1}]) -> true;
+security_policy_settings([{client_cert, not_after_duration_s}]) -> true;
+security_policy_settings(_) -> false.
 
 localhost_only_settings([allow_non_local_ca_upload]) -> true;
 localhost_only_settings([allow_http_node_addition]) -> true;

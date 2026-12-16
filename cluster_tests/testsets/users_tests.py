@@ -1006,7 +1006,30 @@ class UsersTestSet(testlib.BaseTestSet):
                              auth=tuple(new_creds.values()))
             testlib.get_succ(self.cluster, '/settings/rbac/users')
 
+            # The cluster admin cannot change security settings via
+            # /internalSettings, but can change other internal settings
+            before = testlib.get_succ(self.cluster,
+                                      '/internalSettings').json()
+            for key, value in [('internalTlsMinVersion', 'tlsv1.2'),
+                               ('certUseSha1', 'false'),
+                               ('clientCertNotAfterDurationSeconds',
+                                5184000)]:
+                r = testlib.post_fail(self.cluster, '/internalSettings', 403,
+                                      data={key: value},
+                                      auth=(user, password))
+                testlib.assert_in('cluster.admin.security!write', r.text)
+            key = 'rebalanceMovesBeforeCompaction'
+            testlib.post_succ(self.cluster, '/internalSettings',
+                              data={key: before[key]},
+                              auth=(user, password))
+            after = testlib.get_succ(self.cluster,
+                                     '/internalSettings').json()
+            testlib.assert_eq(after, before)
+
             # The full admin still can
+            testlib.post_succ(self.cluster, '/internalSettings',
+                              data={'internalTlsMinVersion':
+                                        before['internalTlsMinVersion']})
             admin_user, admin_password = self.cluster.auth
             testlib.post_succ(self.cluster, '/settings/web',
                               data={'port': 'SAME', 'username': admin_user,
