@@ -43,9 +43,10 @@
                 params :: tuple(),
                 messages,
                 logger :: atom(),
-                log_tref :: undefined | timer:tref(),
+                log_tref :: undefined | reference(),
                 log_buffer = [],
-                dropped=0 :: non_neg_integer()}).
+                dropped=0 :: non_neg_integer(),
+                backlogged = false :: boolean()}).
 
 %% API
 
@@ -145,9 +146,30 @@ handle_info({Port, {data, Data}}, #state{port = Port,
 
     port_deliver(Port),
     {noreply, NewState};
-handle_info(log, State) ->
+handle_info(log, #state{dropped = Dropped} = State) ->
     State1 = log(State),
-    {noreply, State1};
+    %% After a backlog the heap stays large and holds references to many
+    %% binaries until the next GC, which may come much later if the output
+    %% slows down. Hibernating does a fullsweep GC and shrinks the heap.
+    %% Wait for an interval without drops, so we don't hibernate repeatedly
+    %% while the port keeps spamming.
+    if
+        Dropped > 0 ->
+            %% Rearm the timer so the quiet interval gets checked even if
+            %% the port goes silent.
+            TRef = erlang:send_after(?INTERVAL, self(), log),
+            {noreply, State1#state{log_tref = TRef, backlogged = true}};
+        State1#state.backlogged ->
+            case erlang:process_info(self(), message_queue_len) of
+                {message_queue_len, 0} ->
+                    {noreply, State1#state{backlogged = false}, hibernate};
+                _ ->
+                    TRef = erlang:send_after(?INTERVAL, self(), log),
+                    {noreply, State1#state{log_tref = TRef}}
+            end;
+        true ->
+            {noreply, State1}
+    end;
 handle_info({_Port, {exit_status, 0} = Msg}, State) ->
     ?log_info("Got ~p from port ~p. Exiting normally", [Msg, port_name(State)]),
     {stop, normal, State};
@@ -199,6 +221,7 @@ wait_for_child_death(State) ->
 wait_for_child_death_process_info(Msg, State) ->
     case handle_info(Msg, State) of
         {noreply, State2} -> wait_for_child_death(State2);
+        {noreply, State2, hibernate} -> wait_for_child_death(State2);
         {stop, _, State2} -> State2
     end.
 
