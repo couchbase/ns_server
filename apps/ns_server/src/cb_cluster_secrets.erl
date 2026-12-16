@@ -4016,7 +4016,7 @@ chronicle_transaction_with_backoff(Keys, Fun, Retries) ->
                           Retries, ?TXN_BACKOFF_START_MS).
 
 chronicle_transaction(Keys, Fun, Opts, Retries, SleepBase) ->
-    try chronicle_kv:transaction(kv, Keys, Fun) of
+    try chronicle_kv:transaction(kv, Keys, Fun, Opts) of
         {ok, _Rev} -> ok;
         {ok, _Rev, Res} -> {ok, Res};
         {error, exceeded_retries} when Retries > 0 ->

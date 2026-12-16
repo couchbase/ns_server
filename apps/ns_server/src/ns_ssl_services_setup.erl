@@ -2251,6 +2251,7 @@ do_handshake(Version, ServerOpts0, ClientOpts0) ->
 ssl_reason({error, Reason}) -> Reason;
 ssl_reason({ok, Sock})      -> catch ssl:close(Sock), ok;
 ssl_reason(Other)           -> Other.
+
 -endif.
 
 security_config_update_warning(Version, MinVersion) ->

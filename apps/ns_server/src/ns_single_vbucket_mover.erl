@@ -198,7 +198,13 @@ import_snapshot_deks(Bucket, Parent, Nodes, VBucket) ->
     master_activity_events:note_snapshot_deks_import_started(Bucket, VBucket),
     lists:foreach(
       fun(Node) ->
-              janitor_agent:import_snapshot_deks(Bucket, Parent, Node, VBucket)
+              case janitor_agent:import_snapshot_deks(Bucket, Parent, Node,
+                                                      VBucket) of
+                  ok -> ok;
+                  Error ->
+                      erlang:error({import_snapshot_deks_failed,
+                                    Bucket, VBucket, Node, Error})
+              end
       end, Nodes),
     master_activity_events:note_snapshot_deks_import_ended(Bucket, VBucket).
 
