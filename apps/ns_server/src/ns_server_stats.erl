@@ -630,7 +630,9 @@ report_ns_server_stats_helper(Stats, ReportMetricFun, ReportMetaFun) ->
       end, Ordered).
 
 report_raw_stats(ReportMetricFun, ReportMetaFun) ->
-    Stats = lists:sort(fun raw_stat_lte/2, ets:tab2list(?RAW_TABLE)),
+    Stats = [M || {_, M} <- lists:keysort(
+                              1, [{raw_stat_key(M), M} ||
+                                     M <- ets:tab2list(?RAW_TABLE)])],
     lists:foldl(
       fun ({{c_raw, {BinName, _Labels}}, _Value} = M, PrevName) ->
               GroupName = strip_c_raw_suffix(BinName),
@@ -640,16 +642,19 @@ report_raw_stats(ReportMetricFun, ReportMetaFun) ->
       end, undefined, Stats),
     ok.
 
-%% Orders raw stats by name (so a group's "_bucket" stats sort before its
-%% "_count", which sorts before its "_sum"), and, for "_bucket" stats, by
-%% increasing numerical order of their "le" label (with "+Inf" sorting
-%% last).
-raw_stat_lte({{c_raw, {BinNameA, LabelsA}}, _},
-             {{c_raw, {BinNameB, LabelsB}}, _}) ->
-    case BinNameA =:= BinNameB of
-        false -> BinNameA =< BinNameB;
-        true -> le_value(LabelsA) =< le_value(LabelsB)
-    end.
+%% Sort key for raw stats. The samples of a family must be contiguous
+%% (so its TYPE/HELP is reported once) and, within the family, each label
+%% set's samples must not be interleaved with another's. So order by:
+%%  1. the group's base name (e.g. a histogram's name without its
+%%     "_bucket", "_count" or "_sum" suffix),
+%%  2. the labels other than "le" (i.e. the histogram's label set),
+%%  3. "_bucket" before "_count" before "_sum",
+%%  4. increasing numerical order of the "le" label ("+Inf" last).
+%% Labels are already sorted by normalized_metric/1.
+raw_stat_key({{c_raw, {BinName, Labels}}, _}) ->
+    {BaseName, SuffixRank} = split_c_raw_suffix(BinName),
+    {BaseName, lists:keydelete(<<"le">>, 1, Labels), SuffixRank,
+     le_value(Labels)}.
 
 %% Erlang term order sorts numbers before atoms, so 'infinity' naturally
 %% sorts after any numeric "le" value.
@@ -673,14 +678,20 @@ le_number(Bin) ->
 %% this returns the group's base name (i.e. without the suffix), or
 %% BinName unchanged if none of the suffixes match.
 strip_c_raw_suffix(BinName) ->
+    element(1, split_c_raw_suffix(BinName)).
+
+%% Returns the base name and the rank of the suffix, which orders a
+%% histogram label set's samples: "_bucket" (or no suffix), "_count",
+%% "_sum".
+split_c_raw_suffix(BinName) ->
     CountSize = byte_size(BinName) - byte_size(<<"_count">>),
     BucketSize = byte_size(BinName) - byte_size(<<"_bucket">>),
     SumSize = byte_size(BinName) - byte_size(<<"_sum">>),
     case BinName of
-        <<N:CountSize/binary, "_count">> -> N;
-        <<N:BucketSize/binary, "_bucket">> -> N;
-        <<N:SumSize/binary, "_sum">> -> N;
-        _ -> BinName
+        <<N:CountSize/binary, "_count">> -> {N, 1};
+        <<N:BucketSize/binary, "_bucket">> -> {N, 0};
+        <<N:SumSize/binary, "_sum">> -> {N, 2};
+        _ -> {BinName, 0}
     end.
 
 extract_name_and_type({g, {BinName, _Labels}}) ->
@@ -1577,6 +1588,8 @@ stats_type_and_help_test_() ->
       {"empty system stats", fun () -> test_empty_system_stats() end},
       {"missing stat info", fun () -> test_missing_stat_info() end},
       {"raw stats (SDK)", fun () -> test_raw_stats() end},
+      {"raw stats with multiple label sets (SDK)",
+       fun () -> test_raw_stats_multiple_label_sets() end},
       {"one TYPE per family", fun () -> test_one_type_per_family() end}
      ]}.
 
@@ -2228,6 +2241,106 @@ test_raw_stats() ->
           "984914\n">>,
         <<"sdk_kv_retrieval_duration_milliseconds_count{} 984914\n">>,
         <<"sdk_kv_retrieval_duration_milliseconds_sum{} 984914\n">>],
+       Results).
+
+%% SDK stats can have several label sets for a family, e.g. after a node's
+%% alternate address is removed or changed the old "alt_node" series remain
+%% alongside the new ones, as the raw table is never pruned. Each label
+%% set's samples must be contiguous (buckets in "le" order, then "_count",
+%% then "_sum") with one TYPE/HELP per family.
+test_raw_stats_multiple_label_sets() ->
+    ReportMetric =
+        fun (Info) ->
+                menelaus_web_prometheus:report_metric(Info, not_used)
+        end,
+    ReportMeta =
+        fun (FullName) ->
+            menelaus_web_prometheus:report_metric_meta(FullName, not_used)
+        end,
+
+    Name = <<"sdk_kv_retrieval_duration_milliseconds">>,
+    Bucket = <<Name/binary, "_bucket">>,
+    Sum = <<Name/binary, "_sum">>,
+    Count = <<Name/binary, "_count">>,
+    Mut = <<"sdk_kv_mutation_durable_duration_milliseconds">>,
+    MutBucket = <<Mut/binary, "_bucket">>,
+    MutSum = <<Mut/binary, "_sum">>,
+    MutCount = <<Mut/binary, "_count">>,
+    Total = <<"sdk_kv_r_total">>,
+    Alt = {<<"alt_node">>, <<"ext-node0.example.com">>},
+
+    lists:foreach(
+      fun ({Metric, Value}) ->
+              ns_server_stats:notify_counter_raw(Metric, Value)
+      end,
+      misc:shuffle(
+        [{{Sum, [Alt]}, 2100},
+         {{Bucket, [{<<"le">>, <<"+Inf">>}]}, 20},
+         {{Bucket, [{<<"le">>, <<"10">>}, Alt]}, 30},
+         {{Total, []}, 40},
+         {{Count, []}, 20},
+         {{Bucket, [Alt, {<<"le">>, <<"1">>}]}, 25},
+         {{Total, [Alt]}, 60},
+         {{Bucket, [{<<"le">>, <<"10">>}]}, 18},
+         {{Count, [Alt]}, 30},
+         {{Bucket, [{<<"le">>, <<"+Inf">>}, Alt]}, 30},
+         {{Sum, []}, 1000},
+         {{Bucket, [{<<"le">>, <<"1">>}]}, 15},
+         {{MutBucket, [{<<"le">>, <<"10">>}]}, 3},
+         {{MutBucket, [{<<"le">>, <<"+Inf">>}]}, 5},
+         {{MutCount, []}, 5},
+         {{MutSum, []}, 70},
+         {{MutBucket, [Alt, {<<"le">>, <<"10">>}]}, 4},
+         {{MutBucket, [Alt, {<<"le">>, <<"+Inf">>}]}, 6},
+         {{MutCount, [Alt]}, 6},
+         {{MutSum, [Alt]}, 90}])),
+
+    report_raw_stats(ReportMetric, ReportMeta),
+    Results = get(log),
+
+    ?assertEqual(
+       [<<"# TYPE sdk_kv_mutation_durable_duration_milliseconds histogram\n"
+          "# HELP sdk_kv_mutation_durable_duration_milliseconds Latency of "
+          "Key-Value mutations that request synchronous replication, "
+          "measured by the client from dispatch to response.\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_bucket{"
+          "le=\"10\"} 3\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_bucket{"
+          "le=\"+Inf\"} 5\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_count{} 5\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_sum{} 70\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_bucket{alt_node="
+          "\"ext-node0.example.com\",le=\"10\"} 4\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_bucket{alt_node="
+          "\"ext-node0.example.com\",le=\"+Inf\"} 6\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_count{alt_node="
+          "\"ext-node0.example.com\"} 6\n">>,
+        <<"sdk_kv_mutation_durable_duration_milliseconds_sum{alt_node="
+          "\"ext-node0.example.com\"} 90\n">>,
+        <<"# TYPE sdk_kv_r_total counter\n"
+          "# HELP sdk_kv_r_total Total number of Key-Value requests "
+          "dispatched by the client.\n">>,
+        <<"sdk_kv_r_total{} 40\n">>,
+        <<"sdk_kv_r_total{alt_node=\"ext-node0.example.com\"} 60\n">>,
+        <<"# TYPE sdk_kv_retrieval_duration_milliseconds histogram\n"
+          "# HELP sdk_kv_retrieval_duration_milliseconds Latency of "
+          "Key-Value requests that do not write data, measured by the "
+          "client from dispatch to response.\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{le=\"1\"} 15\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{le=\"10\"} 18\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{le=\"+Inf\"} 20\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_count{} 20\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_sum{} 1000\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{alt_node="
+          "\"ext-node0.example.com\",le=\"1\"} 25\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{alt_node="
+          "\"ext-node0.example.com\",le=\"10\"} 30\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_bucket{alt_node="
+          "\"ext-node0.example.com\",le=\"+Inf\"} 30\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_count{alt_node="
+          "\"ext-node0.example.com\"} 30\n">>,
+        <<"sdk_kv_retrieval_duration_milliseconds_sum{alt_node="
+          "\"ext-node0.example.com\"} 2100\n">>],
        Results).
 
 -endif.
