@@ -77,7 +77,9 @@ push_report(TestSettings) ->
                     {error, unsupported};
                 ok ->
                     Call = {push_report, TestSettings},
-                    case gen_server:call(?SERVER, Call) of
+                    %% The report times out its own requests, which can take
+                    %% longer than the default call timeout
+                    case gen_server:call(?SERVER, Call, infinity) of
                         %% An older node replies ok without handling the call
                         ok -> {error, unsupported};
                         Result -> Result
@@ -337,6 +339,29 @@ build_external_nodes(ExternalPayloads) ->
 
       end, #{}, ExternalPayloads).
 
+%% Scope and collection names the Agent Catalog library creates
+agent_catalog_collections() ->
+    [{logs, {<<"agent_activity">>, <<"logs">>}},
+     {tools, {<<"agent_catalog">>, <<"tools">>}},
+     {prompts, {<<"agent_catalog">>, <<"prompts">>}}].
+
+build_agent_catalog() ->
+    Collections = agent_catalog_collections(),
+    %% Don't let a failure here stop the rest of the report being sent
+    Counts =
+        try
+            stats_interface:collection_item_counts(
+              [C || {_, C} <- Collections],
+              ns_cluster_membership:service_active_nodes(kv))
+        catch
+            _:Error:Stack ->
+                ?log_error("Counting Agent Catalog documents crashed with "
+                           "error: ~p~nStacktrace: ~p", [Error, Stack]),
+                #{}
+        end,
+    maps:from_list([{Name, round(maps:get(C, Counts, 0))}
+                    || {Name, C} <- Collections]).
+
 create_report(ExternalPayloads) ->
     Config = ns_config:get(),
     Nodes = ns_node_disco:nodes_wanted(),
@@ -388,10 +413,12 @@ create_report(ExternalPayloads) ->
     Product = build_product(),
     ClusterUuid = menelaus_web:get_uuid_formatted(),
     ExternalNodes = build_external_nodes(ExternalPayloads),
+    AgentCatalog = build_agent_catalog(),
     BasePayload = #{collectedAt => CollectedAt,
                     product => Product,
                     clusterUuid => ClusterUuid,
-                    externalNodes => ExternalNodes},
+                    externalNodes => ExternalNodes,
+                    agentCatalog => AgentCatalog},
     ClusterDetails = #{nodes => NodesData},
     Payload1 = maps:merge(BasePayload, ClusterDetails),
     json:encode(Payload1).
@@ -406,7 +433,8 @@ report_keys() ->
      <<"collectedAt">>,
      <<"nodes">>,
      <<"product">>,
-     <<"externalNodes">>].
+     <<"externalNodes">>,
+     <<"agentCatalog">>].
 
 node_keys() ->
     [<<"cpuLogicalCores">>,
@@ -431,6 +459,10 @@ create_report_test_() ->
              fake_chronicle_kv:setup(),
              PidMap = mock_helpers:setup_mocks([ns_doctor_sup]),
              meck:expect(ns_node_disco, nodes_wanted, 0, [node()]),
+             %% No prompts collection, so it should be reported as 0
+             meck:expect(stats_interface, collection_item_counts, 2,
+                         #{{<<"agent_activity">>, <<"logs">>} => 5.0,
+                           {<<"agent_catalog">>, <<"tools">>} => 3}),
              PidMap
      end,
      fun (PidMap) ->
@@ -445,7 +477,10 @@ create_report_test_() ->
              ReportMap = json:decode(list_to_binary(Report)),
              ?assertListsEqual(report_keys(), maps:keys(ReportMap)),
              [NodeMap] = maps:get(<<"nodes">>, ReportMap),
-             ?assertListsEqual(node_keys(), maps:keys(NodeMap))
+             ?assertListsEqual(node_keys(), maps:keys(NodeMap)),
+             ?assertEqual(#{<<"logs">> => 5, <<"tools">> => 3,
+                            <<"prompts">> => 0},
+                          maps:get(<<"agentCatalog">>, ReportMap))
      end}.
 
 push_report_test_() ->
@@ -460,6 +495,7 @@ push_report_test_() ->
              PidMap1 = mock_helpers:setup_mocks([ns_doctor_sup,
                                                  leader_registry]),
              meck:expect(ns_node_disco, nodes_wanted, 0, [node()]),
+             meck:expect(stats_interface, collection_item_counts, 2, #{}),
              {ok, Pid} = start_link(),
              PidMap1#{?MODULE => Pid}
      end,
