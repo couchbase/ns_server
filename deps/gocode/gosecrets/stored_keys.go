@@ -128,6 +128,7 @@ type awsStoredKey struct {
 	CredsFile    string `json:"credsFile"`
 	Profile      string `json:"profile"`
 	UseIMDS      bool   `jspn:"useIMDS"`
+	ReqTimeoutMs int    `json:"reqTimeoutMs"`
 	CreationTime string `json:"creationTime"`
 }
 
@@ -1535,6 +1536,17 @@ func (k *awsStoredKey) decryptMe(validateKeysProof bool, state *StoredKeysState,
 	return nil
 }
 
+// For keys stored by earlier 8.0 patch releases, which have no timeout, as a
+// stalled endpoint would otherwise block every later key operation
+const defaultAwsReqTimeout = 30 * time.Second
+
+func (k *awsStoredKey) reqTimeout() time.Duration {
+	if k.ReqTimeoutMs <= 0 {
+		return defaultAwsReqTimeout
+	}
+	return time.Duration(k.ReqTimeoutMs) * time.Millisecond
+}
+
 func (k *awsStoredKey) encryptData(data, AD []byte) ([]byte, error) {
 	if k.KeyArn == "TEST_AWS_KEY_ARN" {
 		// This code should be used for test purposes only
@@ -1547,11 +1559,12 @@ func (k *awsStoredKey) encryptData(data, AD []byte) ([]byte, error) {
 	}
 
 	opts := awsutils.AwsConfigOpts{
-		Region:     k.Region,
-		ConfigFile: k.ConfigFile,
-		CredsFile:  k.CredsFile,
-		Profile:    k.Profile,
-		UseIMDS:    k.UseIMDS,
+		Region:          k.Region,
+		ConfigFile:      k.ConfigFile,
+		CredsFile:       k.CredsFile,
+		Profile:         k.Profile,
+		UseIMDS:         k.UseIMDS,
+		TimeoutDuration: k.reqTimeout(),
 	}
 	// AD parameters are strings in Kms :(
 	strAD := base64.StdEncoding.EncodeToString(AD)
@@ -1569,11 +1582,12 @@ func (k *awsStoredKey) decryptData(data, AD []byte) ([]byte, error) {
 		return nil, fmt.Errorf("test decryption error")
 	}
 	opts := awsutils.AwsConfigOpts{
-		Region:     k.Region,
-		ConfigFile: k.ConfigFile,
-		CredsFile:  k.CredsFile,
-		Profile:    k.Profile,
-		UseIMDS:    k.UseIMDS,
+		Region:          k.Region,
+		ConfigFile:      k.ConfigFile,
+		CredsFile:       k.CredsFile,
+		Profile:         k.Profile,
+		UseIMDS:         k.UseIMDS,
+		TimeoutDuration: k.reqTimeout(),
 	}
 	// AD parameters are strings in Kms :(
 	strAD := base64.StdEncoding.EncodeToString(AD)

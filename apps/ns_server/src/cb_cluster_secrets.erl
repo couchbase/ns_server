@@ -37,6 +37,9 @@
 
 -define(MIN_TIMER_INTERVAL, ?get_param(min_timer_interval, 30000)).
 -define(TEST_SECRET_TIMEOUT, ?get_param(secret_test_timeout, 30000)).
+%% Kept within the 8.5 range, as 8.5 rejects larger values in keys on disk
+-define(AWS_REQ_TIMEOUT_MS,
+        max(1000, min(?get_timeout(aws_req, 30000), 5 * 60 * 1000))).
 
 -ifndef(TEST).
 -define(MAX_RECHECK_ROTATION_INTERVAL, ?get_param(rotation_recheck_interval,
@@ -1540,8 +1543,11 @@ ensure_aws_kek_on_disk(#{id := SecretId,
                        "(number of keys to check: ~b)",
                        [SecretId, length(StoredIds)])
     end,
-    Params = maps:with([key_arn, region, profile, config_file,
-                        credentials_file, use_imds], Data),
+    KeyParams = maps:with([key_arn, region, profile, config_file,
+                           credentials_file, use_imds], Data),
+    %% Timeout is not stored with the key, as keys are shared with nodes on
+    %% earlier 8.0 patch releases, which fail on properties they don't know
+    Params = KeyParams#{req_timeout_ms => ?AWS_REQ_TIMEOUT_MS},
     Res = lists:map(
             fun (#{id := Id, creation_time := CreationTime}) ->
                 {Id, encryption_service:store_aws_key(Id, Params, CreationTime,
