@@ -151,7 +151,7 @@ handle_settings_get_enterprise_analytics(Req) ->
     case misc:run_external_tool(
            path_config:component_path(bin, "cbas"),
            ["columnarSettings", "--get"] ++ common_settings_args(),
-           Env, [{stderr_to_stdout, false}]) of
+           Env, [{stderr_to_stdout, false}] ++ permission_checks_stdin(Req)) of
         {0, StdErr, StdOut} ->
             ?log_debug("handle_settings_get success stderr: ~s", [StdErr]),
             menelaus_util:reply_ok(Req, "application/json", StdOut);
@@ -169,9 +169,10 @@ handle_settings_post_enterprise_analytics(Req) ->
             {K, convert_for_json_encoding(V)} end,
             mochiweb_request:parse_post(Req)))}],
     JsonObject = mochijson2:encode(
-        Settings ++ [{audit, ns_audit:prepare_log_body(Req, [])}]),
+                   Settings ++ [{audit, ns_audit:prepare_log_body(Req, [])}]
+                   ++ permission_checks(Req)),
     Env = ns_ports_setup:build_cbauth_env_vars(ns_config:latest(),
-        "cbas_settings"),
+                                               "cbas_settings"),
     MaxStoragePartitions = config_profile:search(
         {cbas, max_storage_partitions}, -1),
     SkipValidation = config_profile:search(
@@ -188,6 +189,32 @@ handle_settings_post_enterprise_analytics(Req) ->
         {_Code, StdOut} ->
             menelaus_util:reply(Req, StdOut, 400,
                                 [{"Content-Type", "application/json"}])
+    end.
+
+%% The cbas binary runs under its own cbauth identity, so it cannot tell
+%% which permissions the caller holds beyond the one that guards the
+%% route. Evaluate the permissions the profile lists against the caller's
+%% own authn_res and pass the verdicts on, keyed as checkPermissions keys
+%% them, so that the binary can restrict individual settings. Nothing is
+%% passed when the profile lists none.
+permission_checks(Req) ->
+    case config_profile:search({cbas, settings_permission_checks}, []) of
+        [] ->
+            [];
+        Permissions ->
+            [{permissions,
+              [{menelaus_web_rbac:format_permission(P),
+                menelaus_auth:has_permission(P, Req)} || P <- Permissions]}]
+    end.
+
+%% "columnarSettings --get" takes no other input, so its stdin carries the
+%% verdicts alone, and is left untouched when there are none.
+permission_checks_stdin(Req) ->
+    case permission_checks(Req) of
+        [] ->
+            [];
+        Checks ->
+            [{write_data, mochijson2:encode(Checks)}]
     end.
 
 convert_for_json_encoding(Value) ->
@@ -374,3 +401,38 @@ cbas_stderr(Bin) ->
             %% No newline yet; buffer remaining data
             [Remaining]
     end.
+
+-ifdef(TEST).
+permission_checks_test() ->
+    Perms = [{[settings], write}, {[settings, analytics], write}],
+    Json = <<"{\"permissions\":{\"cluster.settings!write\":false,"
+             "\"cluster.settings.analytics!write\":true}}">>,
+    try
+        meck:new([config_profile, menelaus_auth], [passthrough]),
+        meck:expect(menelaus_auth, has_permission,
+                    fun ({[settings], write}, req) -> false;
+                        ({[settings, analytics], write}, req) -> true
+                    end),
+
+        meck:expect(config_profile, get,
+                    fun () -> ?DEFAULT_EMPTY_PROFILE_FOR_TESTS end),
+        ?assertEqual([], permission_checks(req)),
+        ?assertEqual([], permission_checks_stdin(req)),
+
+        meck:expect(config_profile, get,
+                    fun () ->
+                            [{name, "analytics"},
+                             {{cbas, settings_permission_checks}, Perms}]
+                    end),
+        ?assertEqual([{permissions,
+                       [{<<"cluster.settings!write">>, false},
+                        {<<"cluster.settings.analytics!write">>, true}]}],
+                     permission_checks(req)),
+        ?assertEqual(
+           Json, iolist_to_binary(mochijson2:encode(permission_checks(req)))),
+        [{write_data, Stdin}] = permission_checks_stdin(req),
+        ?assertEqual(Json, iolist_to_binary(Stdin))
+    after
+        meck:unload([config_profile, menelaus_auth])
+    end.
+-endif.

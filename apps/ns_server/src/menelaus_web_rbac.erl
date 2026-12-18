@@ -42,6 +42,7 @@
          handle_get_user_uuid_for_cbauth/1,
          handle_get_user_buckets_for_cbauth/1,
          forbidden_response/1,
+         format_permission/1,
          role_to_string/1,
          role_to_atom/1,
          validate_cred/2,
