@@ -2139,8 +2139,9 @@ reply({error, too_many}, Req) ->
 
 handle_delete_group(GroupId, Req) ->
     assert_groups_and_ldap_enabled(),
-    verify_security_roles_access(
-      Req, ?SECURITY_WRITE, menelaus_users:get_group_roles(GroupId)),
+    Roles = menelaus_users:get_group_roles(GroupId),
+    verify_security_roles_access(Req, ?SECURITY_WRITE, Roles),
+    verify_user_admin_roles_access(Req, write, Roles),
     verify_ldap_access(Req, menelaus_users:has_group_ldap_ref(GroupId)),
 
     case menelaus_users:delete_group(GroupId) of
@@ -2250,8 +2251,15 @@ handle_get_group(GroupId, Req) ->
         false ->
             menelaus_util:reply_json(Req, <<"Unknown group.">>, 404);
         true ->
-            verify_security_roles_access(
-              Req, ?SECURITY_READ, menelaus_users:get_group_roles(GroupId)),
+            Roles = menelaus_users:get_group_roles(GroupId),
+            verify_security_roles_access(Req, ?SECURITY_READ, Roles),
+            verify_user_admin_roles_access(Req, read, Roles),
+            case menelaus_users:has_group_ldap_ref(GroupId) of
+                true ->
+                    menelaus_util:require_permission(Req, ?EXTERNAL_READ);
+                false ->
+                    ok
+            end,
             ns_audit:rbac_info_retrieved(Req, groups),
             menelaus_util:reply_json(Req, get_group_json(GroupId))
     end.
