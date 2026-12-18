@@ -25,15 +25,27 @@ import (
 	"path/filepath"
 )
 
-func check(dir, probe string) string {
+// A reason the directory can't be used, printed as is
+type unusableError string
+
+func (e unusableError) Error() string { return string(e) }
+
+const (
+	errDoesNotExist  unusableError = "does_not_exist"
+	errNotADirectory unusableError = "not_a_directory"
+	errPathTooLong   unusableError = "path_too_long"
+	errNotWritable   unusableError = "not_writable"
+)
+
+func check(dir, probe string) error {
 	info, err := os.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return "does_not_exist"
+		return errDoesNotExist
 	case err != nil:
-		return errnoName(err)
+		return err
 	case !info.IsDir():
-		return "not_a_directory"
+		return errNotADirectory
 	}
 
 	// The access bits don't reflect ACLs, so the only reliable check is to
@@ -42,13 +54,24 @@ func check(dir, probe string) string {
 	path := filepath.Join(dir, probe)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if isNameTooLong(err) {
-		return "path_too_long"
+		return errPathTooLong
 	} else if err != nil {
-		return "not_writable"
+		return errNotWritable
 	}
 	f.Close()
 	os.Remove(path)
-	return "ok"
+	return nil
+}
+
+func resultName(err error) string {
+	var unusable unusableError
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.As(err, &unusable):
+		return string(unusable)
+	}
+	return errnoName(err)
 }
 
 func main() {
@@ -58,7 +81,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	result := make(chan string, 1)
+	result := make(chan error, 1)
 	go func() {
 		result <- check(os.Args[1], os.Args[2])
 	}()
@@ -69,5 +92,5 @@ func main() {
 		os.Stdin.Read(make([]byte, 1))
 		os.Exit(1)
 	}()
-	fmt.Println(<-result)
+	fmt.Println(resultName(<-result))
 }
