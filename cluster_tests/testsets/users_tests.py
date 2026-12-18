@@ -962,6 +962,35 @@ class UsersTestSet(testlib.BaseTestSet):
                              403, data=data,
                              auth=(local_user_admin, local_user_admin_password))
 
+            # "local user admin" cannot get a group containing an
+            # "external user admin" role
+            testlib.get_fail(
+                    self.cluster,
+                    f'/settings/rbac/groups/{external_user_admin_group}',
+                    403, auth=(local_user_admin, local_user_admin_password))
+
+            # "local user admin" cannot update a group containing an
+            # "external user admin" role
+            testlib.put_fail(
+                    self.cluster,
+                    f'/settings/rbac/groups/{external_user_admin_group}',
+                    403, data={'roles': 'backup_admin'},
+                    auth=(local_user_admin, local_user_admin_password))
+
+            # "local user admin" cannot delete a group containing an
+            # "external user admin" role
+            testlib.delete_fail(
+                    self.cluster,
+                    f'/settings/rbac/groups/{external_user_admin_group}',
+                    403, auth=(local_user_admin, local_user_admin_password))
+
+            # ...and the group (and its members' roles) remain intact
+            r = testlib.get_succ(
+                    self.cluster,
+                    f'/settings/rbac/groups/{external_user_admin_group}')
+            roles = sorted(x['role'] for x in r.json()['roles'])
+            assert roles == ['backup_admin', 'user_admin_external'], roles
+
         finally:
             # Clean up users/group created by this test
             delete_user(self.cluster, 'local', local_user_admin)
@@ -970,6 +999,63 @@ class UsersTestSet(testlib.BaseTestSet):
             testlib.ensure_deleted(
                     self.cluster,
                     f'/settings/rbac/groups/{external_user_admin_group}')
+
+    # This test ensures a group mapped to an LDAP group is only visible to
+    # users who can read external users/groups, for both the list and the
+    # single-group endpoints.
+    def ldap_group_visibility_test(self):
+        local_user_admin = 'localUserAdmin'
+        external_user_admin = 'externalUserAdmin'
+        ldap_group = 'ldapMappedGroup'
+        try:
+            local_user_admin_password = testlib.random_str(10)
+            put_user(self.cluster, 'local', local_user_admin,
+                     password=local_user_admin_password,
+                     roles='user_admin_local',
+                     full_name=testlib.random_str(10),
+                     validate_user_props=True)
+
+            external_user_admin_password = testlib.random_str(10)
+            put_user(self.cluster, 'local', external_user_admin,
+                     password=external_user_admin_password,
+                     roles='user_admin_external',
+                     full_name=testlib.random_str(10),
+                     validate_user_props=True)
+
+            testlib.put_succ(
+                    self.cluster, f'/settings/rbac/groups/{ldap_group}',
+                    data={'roles': 'backup_admin',
+                          'ldap_group_ref':
+                              'cn=group,ou=groups,dc=example,dc=com'})
+
+            # "local user admin" doesn't see the group in the list...
+            r = testlib.get_succ(
+                    self.cluster, '/settings/rbac/groups',
+                    auth=(local_user_admin, local_user_admin_password))
+            ids = [g['id'] for g in r.json()]
+            assert ldap_group not in ids, ids
+
+            # ...and cannot get it directly
+            testlib.get_fail(
+                    self.cluster, f'/settings/rbac/groups/{ldap_group}', 403,
+                    auth=(local_user_admin, local_user_admin_password))
+
+            # "external user admin" can do both
+            r = testlib.get_succ(
+                    self.cluster, '/settings/rbac/groups',
+                    auth=(external_user_admin, external_user_admin_password))
+            ids = [g['id'] for g in r.json()]
+            assert ldap_group in ids, ids
+
+            testlib.get_succ(
+                    self.cluster, f'/settings/rbac/groups/{ldap_group}',
+                    auth=(external_user_admin, external_user_admin_password))
+
+        finally:
+            delete_user(self.cluster, 'local', local_user_admin)
+            delete_user(self.cluster, 'local', external_user_admin)
+            testlib.ensure_deleted(
+                    self.cluster, f'/settings/rbac/groups/{ldap_group}')
 
 
     def cluster_admin_role_test(self):
