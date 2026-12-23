@@ -10,6 +10,10 @@
 
 -include("ns_common.hrl").
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 -export([system/0,
          sysproc/0,
          buckets_interesting/0,
@@ -17,6 +21,7 @@
          for_alerts/0,
          for_resource_management/1,
          total_active_logical_data_size/1,
+         collection_item_counts/2,
          for_storage_mode_migration/2,
          current_items_total/1,
          current_items_total/2,
@@ -133,6 +138,31 @@ from_nodes(Nodes, Function, Args, Timeout) ->
     end,
     GoodRes.
 
+%% Run a query against each node's stats, with a request that nodes on older
+%% versions also serve
+extract_from_nodes(Nodes, Query, Timeout) ->
+    Now = os:system_time(second),
+    Res = misc:parallel_map_partial(
+            fun (Node) ->
+                    Ref = make_ref(),
+                    gen_server:cast({ns_server_stats, Node},
+                                    {extract, {self(), Ref}, Query, Now, Now, 1,
+                                     Timeout}),
+                    receive {Ref, R} -> R end
+            end, Nodes, Timeout),
+    {GoodRes, BadRes} =
+        misc:partitionmap(
+          fun ({Node, {ok, {ok, R}}}) -> {left, {Node, R}};
+              ({Node, Error}) -> {right, {Node, Error}}
+          end, lists:zip(Nodes, Res)),
+    case BadRes of
+        [] -> ok;
+        _ ->
+            ?log_error("Failed to run query ~s on ~p with reason:~n~p",
+                       [Query, [N || {N, _} <- BadRes], BadRes])
+    end,
+    GoodRes.
+
 %% Return current metrics values required for alert conditions checks
 %%
 %% Note that this function also maps real metrics names to metric
@@ -244,6 +274,29 @@ total_active_logical_data_size(Nodes) ->
           Nodes,
           fun (_Key, Values) -> lists:sum(Values) end))).
 
+%% Sum the given collections' item counts over all buckets and nodes
+-spec collection_item_counts([{Scope, Collection}], [node()]) ->
+          #{{Scope, Collection} => number()}
+              when Scope :: binary(),
+                   Collection :: binary().
+collection_item_counts(Collections, Nodes) ->
+    {Scopes, Names} = lists:unzip(Collections),
+    Query = promQL:format_promql(
+              promQL:sum_by(
+                [<<"scope">>, <<"collection">>],
+                {[{eq, <<"name">>, <<"kv_collection_item_count">>},
+                  {eq_any, <<"scope">>, lists:usort(Scopes)},
+                  {eq_any, <<"collection">>, lists:usort(Names)}]})),
+    Res = latest_from_nodes(
+            Query,
+            fun (Props) ->
+                    Key = {proplists:get_value(<<"scope">>, Props),
+                           proplists:get_value(<<"collection">>, Props)},
+                    lists:member(Key, Collections) andalso {true, Key}
+            end, Nodes),
+    maps:from_list(
+      aggregate_over_nodes(Res, fun (_Key, Values) -> lists:sum(Values) end)).
+
 %% Gets the minimum resident ratio and the maximum data size, across all nodes.
 %% Used to check that a storage migration is safe to perform
 -spec for_storage_mode_migration(bucket_name(), [node()]) ->
@@ -290,6 +343,9 @@ aggregated_by_bucket(Q, Nodes, Aggregator) ->
                             false
                     end
             end, Nodes),
+    aggregate_over_nodes(Res, Aggregator).
+
+aggregate_over_nodes(Res, Aggregator) ->
     %% Flatten out the nodes
     Flattened = lists:flatmap(
                   fun ({_Node, Buckets}) ->
@@ -334,24 +390,39 @@ failover_safeness_level(Bucket) ->
 latest_aggregated(Metric, NameParser, Nodes) ->
     from_nodes(Nodes, latest, [Metric, NameParser], ?DEFAULT_TIMEOUT).
 
+%% Same result as latest_aggregated, but names are parsed on this node, so
+%% that nodes running another build are not sent a fun
+latest_from_nodes(Query, NameParser, Nodes) ->
+    [{Node, parse_latest(Res, NameParser)}
+     || {Node, Res} <- extract_from_nodes(Nodes, Query, ?DEFAULT_TIMEOUT)].
+
 latest(Query, NameParser) ->
     latest(Query, NameParser, undefined).
 latest(Query, NameParser, Timeout) ->
     Settings = prometheus_cfg:settings(),
     case prometheus:query(Query, undefined, Timeout, Settings) of
-        {ok, JsonArray} ->
-            lists:filtermap(
-              fun ({Props}) ->
-                  {MetricProps} = proplists:get_value(<<"metric">>, Props),
-                  [_, Val] = proplists:get_value(<<"value">>, Props),
-                  case NameParser(MetricProps) of
-                      {true, Name} ->
-                          {true, {Name, promQL:parse_value(Val)}};
-                      false ->
-                          false
-                  end
-              end, JsonArray);
+        {ok, JsonArray} -> parse_latest(JsonArray, NameParser);
         {error, _} -> []
+    end.
+
+parse_latest(JsonArray, NameParser) ->
+    lists:filtermap(
+      fun ({Props}) ->
+          {MetricProps} = proplists:get_value(<<"metric">>, Props),
+          [_, Val] = latest_value(Props),
+          case NameParser(MetricProps) of
+              {true, Name} ->
+                  {true, {Name, promQL:parse_value(Val)}};
+              false ->
+                  false
+          end
+      end, JsonArray).
+
+%% A range query gives a list of values rather than one
+latest_value(Props) ->
+    case proplists:get_value(<<"value">>, Props) of
+        undefined -> lists:last(proplists:get_value(<<"values">>, Props));
+        Value -> Value
     end.
 
 %% Stat names changed in Chesire-Cat
@@ -376,3 +447,51 @@ interesting_stats_backward_compat_mapping(BucketStats) ->
 
 zero_not_existing_stats(StatsData, StatsNames) ->
     misc:update_proplist([{N, 0} || N <- StatsNames], StatsData).
+
+-ifdef(TEST).
+item_count_series(Scope, Collection, Value) ->
+    {[{<<"metric">>, {[{<<"scope">>, Scope}, {<<"collection">>, Collection}]}},
+      {<<"values">>, [[1, Value]]}]}.
+
+%% Answer extract requests with the given replies in turn, with none for no
+%% answer
+fake_extract(_Parent, []) ->
+    ok;
+fake_extract(Parent, [Reply | Rest]) ->
+    receive
+        {'$gen_cast', {extract, {From, Ref}, Query, _, _, _, _}} ->
+            Parent ! {query, Query},
+            case Reply of
+                none -> ok;
+                _ -> From ! {Ref, Reply}
+            end,
+            fake_extract(Parent, Rest)
+    end.
+
+collection_item_counts_test() ->
+    %% Only a requested collection is counted
+    Ok = {ok, [item_count_series(<<"s">>, <<"a">>, <<"2">>),
+               item_count_series(<<"s">>, <<"b">>, <<"7">>)]},
+    Replies = [Ok, Ok, {error, test}, none],
+    Parent = self(),
+    register(ns_server_stats,
+             spawn_link(fun () -> fake_extract(Parent, Replies) end)),
+    fake_ns_config:setup(),
+    fake_ns_config:update_snapshot(
+      {node, node(), {timeout, {?MODULE, default}}}, 100),
+    try
+        %% Send every request to this node, standing in for four nodes
+        ?assertEqual(#{{<<"s">>, <<"a">>} => 4},
+                     collection_item_counts([{<<"s">>, <<"a">>},
+                                             {<<"t">>, <<"b">>}],
+                                            lists:duplicate(4, node()))),
+        receive {query, Query} ->
+                ?assertEqual(<<"sum by (scope,collection) "
+                               "({name=`kv_collection_item_count`,"
+                               "scope=~`s|t`,collection=~`a|b`})">>,
+                             iolist_to_binary(Query))
+        end
+    after
+        fake_ns_config:teardown()
+    end.
+-endif.
