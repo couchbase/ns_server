@@ -46,6 +46,7 @@
          handle_get_user_buckets_for_cbauth/1,
          forbidden_response/1,
          role_to_binary/1,
+         format_permission/1,
          role_to_string/1,
          string_to_role/1,
          validate_cred/2,
