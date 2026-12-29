@@ -272,6 +272,7 @@ secret_validators(CurProps, Snapshot) ->
                              ?GCPKMS_KEY_TYPE, ?AZUREKMS_KEY_TYPE,
                              ?HASHIKMS_KEY_TYPE, ?KMIP_KEY_TYPE], _),
      validator:convert(type, binary_to_atom(_, latin1), _),
+     validator:validate(fun check_type_supported/1, type, _),
      validator:required(type, _),
      validate_key_usage(usage, Snapshot, _),
      validator:required(usage, _),
@@ -685,7 +686,10 @@ validate_key_usage(Name, Snapshot, State) ->
               <<"audit-encryption">> ->
                   {value, audit_encryption};
               <<"other-encryption">> ->
-                  {value, other_encryption};
+                  maybe
+                      ok ?= check_is_85(),
+                      {value, other_encryption}
+                  end;
               <<"log-encryption">> ->
                   {value, log_encryption};
               _ ->
@@ -805,11 +809,19 @@ awskms_key_validators(CurSecretProps) ->
      validator:string(configFile, _),
      validator:default(configFile, "", _),
      validate_optional_file(configFile, _),
-     validator:integer(reqTimeoutMs, 1000, ?MAX_KMS_GO_TIMEOUT_MS, _),
-     validator:default(reqTimeoutMs, ?AWSKMS_DEFAULT_REQ_TIMEOUT_MS, _),
      validator:validate(fun (_) -> {error, "read only"} end, storedKeyIds, _),
      validator:string(profile, _),
      validator:default(profile, "", _)] ++
+    %% Pre-8.5 nodes fail to format AWS keys that have req_timeout_ms, so it
+    %% must not be stored, not even as a default.
+    case cluster_compat_mode:is_cluster_85() of
+        true ->
+            [validator:integer(reqTimeoutMs, 1000, ?MAX_KMS_GO_TIMEOUT_MS, _),
+             validator:default(reqTimeoutMs, ?AWSKMS_DEFAULT_REQ_TIMEOUT_MS,
+                               _)];
+        false ->
+            []
+    end ++
     case CurSecretProps of
         #{data := #{key_arn := KeyArn, region := Region}} ->
             [enforce_static_field_validator(keyARN, KeyArn, _),
@@ -1528,6 +1540,24 @@ secret_uses_node_sm(#{data := Data}) ->
 secret_uses_node_sm(_) ->
     false.
 
+%% cb_cluster_secrets crashes on pre-8.5 nodes if it finds a key of a type it
+%% doesn't know in chronicle.
+check_type_supported(Type) when Type =:= ?GCPKMS_KEY_TYPE;
+                                Type =:= ?AZUREKMS_KEY_TYPE;
+                                Type =:= ?HASHIKMS_KEY_TYPE ->
+    check_is_85();
+check_type_supported(_Type) ->
+    ok.
+
+check_is_85() ->
+    case cluster_compat_mode:is_cluster_85() of
+        true ->
+            ok;
+        false ->
+            {error, io_lib:format("Not supported until cluster is fully ~s",
+                                  [?version_string(?VERSION_85)])}
+    end.
+
 %% Not using menelaus_util:assert_is_79() because it returns text
 %% instead of "global error" json, which is needed for the UI to show
 %% the error in a proper way
@@ -1878,5 +1908,72 @@ is_writable_with_roles_test() ->
     %% What the writability MFA built by is_writable_mfa/1 evaluates
     ?assertEqual(true, is_writable_remote({roles, FullAccess}, other_node,
                                           ConfigSecret, Snapshot)).
+
+mixed_cluster_validation_test_() ->
+    NotSupported = "Not supported until cluster is fully 8.5",
+    Validate =
+        fun (Name, Value, Validators) ->
+                case validator:handle_proplist([{Name, Value}], Validators) of
+                    {ok, Props} -> {ok, Props};
+                    {error, [{Name, Error}]} -> {error, lists:flatten(Error)}
+                end
+        end,
+    Type = fun (T) ->
+                   Validate("type", T,
+                            [validator:validate(fun check_type_supported/1,
+                                                type, _)])
+           end,
+    Usage = fun (U) ->
+                    Validate("usage", [U], [validate_key_usage(usage, #{}, _)])
+            end,
+    AwsTimeout =
+        fun (Args) ->
+                case validator:handle_proplist(
+                       [{"keyARN", "TEST_AWS_KEY_ARN"} | Args],
+                       awskms_key_validators(#{}) ++
+                           [validator:unsupported(_)]) of
+                    {ok, Props} -> proplists:get_value(reqTimeoutMs, Props);
+                    {error, Errors} -> {error, Errors}
+                end
+        end,
+    NewTypes = [?GCPKMS_KEY_TYPE, ?AZUREKMS_KEY_TYPE, ?HASHIKMS_KEY_TYPE],
+    OldTypes = [?CB_MANAGED_KEY_TYPE, ?AWSKMS_KEY_TYPE, ?KMIP_KEY_TYPE],
+    WithCompat =
+        fun (Is85, Fun) ->
+                {setup,
+                 fun () ->
+                         meck:new(cluster_compat_mode, [passthrough]),
+                         meck:expect(cluster_compat_mode, is_cluster_85,
+                                     fun () -> Is85 end)
+                 end,
+                 fun (_) -> meck:unload(cluster_compat_mode) end,
+                 Fun}
+        end,
+    [{"pre-8.5",
+      WithCompat(
+        false,
+        fun () ->
+                [?assertEqual({error, NotSupported}, Type(T)) || T <- NewTypes],
+                [?assertEqual({ok, [{type, T}]}, Type(T)) || T <- OldTypes],
+                ?assertEqual({error,
+                              "\"other-encryption\" - " ++ NotSupported},
+                             Usage(<<"other-encryption">>)),
+                ?assertEqual({ok, [{usage, [log_encryption]}]},
+                             Usage(<<"log-encryption">>)),
+                ?assertEqual({error, [{"reqTimeoutMs", <<"Unsupported key">>}]},
+                             AwsTimeout([{"reqTimeoutMs", 5000}])),
+                ?assertEqual(undefined, AwsTimeout([]))
+        end)},
+     {"8.5",
+      WithCompat(
+        true,
+        fun () ->
+                [?assertEqual({ok, [{type, T}]}, Type(T))
+                 || T <- NewTypes ++ OldTypes],
+                ?assertEqual({ok, [{usage, [other_encryption]}]},
+                             Usage(<<"other-encryption">>)),
+                ?assertEqual(5000, AwsTimeout([{"reqTimeoutMs", 5000}])),
+                ?assertEqual(?AWSKMS_DEFAULT_REQ_TIMEOUT_MS, AwsTimeout([]))
+        end)}].
 
 -endif.

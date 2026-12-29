@@ -362,6 +362,77 @@ class ClusterCapabilitiesUpgradeChecks(UpgradeCheckSuite):
         assert sorted(search_diff) == sorted(['scoreFusion', 'udfQuery'])
 
 
+class EncryptionKeysUpgradeChecks(UpgradeCheckSuite):
+    """Keys that 8.0 nodes can't handle are rejected in a mixed cluster."""
+
+    PATH = "/settings/encryptionKeys"
+    NOT_SUPPORTED = "Not supported until cluster is fully 8.5"
+
+    @staticmethod
+    def key(key_type, data, usage="bucket-encryption"):
+        return {"name": f"Upgrade {key_type}", "type": key_type,
+                "usage": [usage], "data": data}
+
+    def aws_key(self, **data):
+        return self.key("awskms-symmetric-key",
+                        {"keyARN": "TEST_AWS_KEY_ARN", **data})
+
+    def gcp_key(self):
+        return self.key("gcpkms-symmetric-key",
+                        {"keyResourceId": "TEST_GCP_RESOURCE_ID"})
+
+    def assert_rejected(self, key):
+        r = testlib.post_fail(self.new_node, self.PATH, expected_code=400,
+                              json=key)
+        return r.json()["errors"]
+
+    def before_upgrade(self):
+        pass
+
+    def mixed_cluster_checks(self):
+        if self.compat_mode == '7.6':
+            # Encryption keys are not supported at all
+            return
+
+        for key in [self.gcp_key(),
+                    self.key("azurekms-key", {}),
+                    self.key("hashikms-key", {})]:
+            errors = self.assert_rejected(key)
+            assert errors["type"] == self.NOT_SUPPORTED, errors
+
+        errors = self.assert_rejected(
+            self.key("cb-server-managed-aes-key-256", {"autoRotation": False},
+                     usage="other-encryption"))
+        assert self.NOT_SUPPORTED in str(errors["usage"]), errors
+
+        errors = self.assert_rejected(self.aws_key(reqTimeoutMs=5000))
+        assert errors["data"]["reqTimeoutMs"] == "Unsupported key", errors
+
+        # Keys stored by the new node must stay readable on the old one
+        self.aws_id = testlib.post_succ(self.new_node, self.PATH,
+                                        json=self.aws_key()).json()["id"]
+        testlib.get_succ(self.old_node, self.PATH)
+        testlib.put_succ(self.new_node, f"{self.PATH}/{self.aws_id}",
+                         json={**self.aws_key(), "name": "Renamed"})
+        keys = testlib.get_succ(self.old_node, self.PATH).json()
+        assert [k["name"] for k in keys] == ["Renamed"], keys
+
+    def post_upgrade_checks(self):
+        if self.prior_compat_mode == '7.6':
+            return
+
+        aws_path = f"{self.PATH}/{self.aws_id}"
+        testlib.put_succ(self.new_node, aws_path,
+                         json=self.aws_key(reqTimeoutMs=5000))
+        aws_key = testlib.get_succ(self.new_node, aws_path).json()
+        assert aws_key["data"]["reqTimeoutMs"] == 5000, aws_key
+
+        gcp_id = testlib.post_succ(self.new_node, self.PATH,
+                                   json=self.gcp_key()).json()["id"]
+        for key_id in [self.aws_id, gcp_id]:
+            testlib.delete_succ(self.new_node, f"{self.PATH}/{key_id}")
+
+
 class UpgradeChecks(testlib.BaseTestSet):
     """Drives upgrade check suites through a single upgrade cycle.
 
@@ -376,6 +447,7 @@ class UpgradeChecks(testlib.BaseTestSet):
         IndexSettingsUpgradeChecks,
         ClusterCapabilitiesUpgradeChecks,
         JwtUpgradeChecks,
+        EncryptionKeysUpgradeChecks,
         ExampleUpgradeChecks,
     ]
 
